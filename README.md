@@ -7,7 +7,7 @@
 [![Prometheus](https://img.shields.io/badge/Metrics-Prometheus%20%2B%20Alertmanager-E6522C.svg)](#)
 [![AIOps](https://img.shields.io/badge/AIOps-Tool%20Calling%20%2B%20RAG-10B981.svg)](#)
 
-**OpsPilot** 是一套轻量级、面向企业生产规范设计的云原生智能运维（SRE + AIOps）开源平台。无需 GPU，在普通 **2 核 2G 及以上 Linux 服务器** 即可一键部署全套监控栈与 AI 排障引擎（全栈 7 容器常驻内存仅约 **320 MB**）。
+**OpsPilot** 是一套轻量级、面向企业生产规范设计的云原生智能运维（SRE + AIOps）开源平台。
 
 系统基于行业标准 **`Prometheus + Alertmanager + Grafana`** 可观测性底座，结合 **确定性只读取证 Agent + SOP-as-Code 知识库 + 后台自动核销巡检器（Auto-Verify Reconciler）**，完整打通企业 AIOps 闭环：
 
