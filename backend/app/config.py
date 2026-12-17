@@ -44,12 +44,15 @@ class Settings:
         default_factory=lambda: int(os.getenv("ALERT_DEDUP_COOLDOWN_SECONDS", "60"))
     )
 
-    # 三级安全风控与自愈护栏
+    # 三级安全风控与 AI 自动自愈护栏（默认开启白名单自愈，受容器白名单 + 冷却期 + 每小时熔断保护）
     auto_remediate_l1: bool = field(
-        default_factory=lambda: _parse_bool(os.getenv("AUTO_REMEDIATE_L1"), False)
+        default_factory=lambda: _parse_bool(os.getenv("AUTO_REMEDIATE_L1"), True)
     )
     l1_auto_actions: list[str] = field(
-        default_factory=lambda: _parse_csv(os.getenv("L1_AUTO_ACTIONS"), ["clean_temp_logs"])
+        default_factory=lambda: _parse_csv(
+            os.getenv("L1_AUTO_ACTIONS"),
+            ["clean_temp_logs", "reset_demo_chaos", "restart_container"],
+        )
     )
     remediation_cooldown_seconds: int = field(
         default_factory=lambda: int(os.getenv("REMEDIATION_COOLDOWN_SECONDS", "300"))

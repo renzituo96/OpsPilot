@@ -204,7 +204,7 @@ def cmd_help() -> None:
         ("ops prune <天数>", "安全清理已闭环历史并回收空间（如 ops prune 7，传 0 清全部已闭环）"),
         ("ops diagnose <事件ID>", "对该事件重新执行一次 AI 只读取证诊断"),
         ("ops stats", "查看告警降噪率、MTTR、活跃事件与大模型引擎状态"),
-        ("ops auto on|off", "动态开关 L1 低风险白名单自动自愈（默认关闭，L2 始终人工处理）"),
+        ("ops auto on|off", "动态开关白名单 AI 自动自愈（默认开启；宿主机/未托管容器始终人工处理）"),
         ("ops kb / ops kb reload", "查看或热重载 knowledge_base/*.md 运维知识库"),
     ]
     for cmd_str, desc in rows:
@@ -231,7 +231,7 @@ def cmd_stats() -> None:
     print(f"  修复与核销    : 待处置 {yellow(str(s['pending_approvals']))}  |  L1自动 {s['auto_remediated_count']}  |  人工核销 {s['manual_remediated_count']}")
     print(f"  平均诊断耗时  : {round((s['avg_diagnosis_ms'] or 0) / 1000.0, 1)} 秒")
     print(f"  平均恢复 MTTR : {mttr}")
-    print(f"  L1 自动自愈   : {l1_state}  （白名单: {', '.join(s['l1_auto_actions'])}）")
+    print(f"  AI 自动自愈   : {l1_state}  （白名单: {', '.join(s['l1_auto_actions'])}）")
     print(f"  SOP 知识库    : 已索引 {s['kb_doc_count']} 篇 Markdown 手册")
     print(bold(LINE_EQ))
 
@@ -464,12 +464,12 @@ def cmd_auto(mode: str | None) -> None:
     if mode not in ("on", "off"):
         p = api("GET", "/api/v1/policy")
         st = green("已开启") if p["auto_remediate_l1"] else yellow("已关闭")
-        print(f"当前 L1 自动自愈状态：{st} | 白名单动作：{p['l1_auto_actions']} | 冷却：{p['remediation_cooldown_seconds']}s")
+        print(f"当前 AI 自动自愈状态：{st} | 动作白名单：{p['l1_auto_actions']} | 托管容器：{p['managed_containers']} | 冷却：{p['remediation_cooldown_seconds']}s")
         print("切换用法：ops auto on  或  ops auto off")
         return
     p = api("PUT", "/api/v1/policy", {"auto_remediate_l1": mode == "on"})
-    st = green("已开启（L1 低风险自动清理，L2 仍需人工执行原生命令）") if p["auto_remediate_l1"] else yellow("已关闭（全部由你亲手执行原生命令 + 后台自动核销）")
-    print(f"[风控策略已更新] L1 自动自愈：{st}")
+    st = green("已开启（白名单动作 + 托管无状态容器自动自愈，宿主机/未托管服务始终人工处理）") if p["auto_remediate_l1"] else yellow("已关闭（全部改为原生人工命令执行 + 后台自动核销）")
+    print(f"[风控策略已更新] AI 自动自愈：{st}")
 
 
 def cmd_kb(sub: str | None) -> None:

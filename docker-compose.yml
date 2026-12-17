@@ -133,7 +133,7 @@ services:
     networks:
       - opspilot-net
 
-  # 6. cAdvisor 容器资源指标采集
+  # 7. cAdvisor 容器资源指标采集
   cadvisor:
     image: ${CADVISOR_IMAGE:-gcr.io/cadvisor/cadvisor:v0.49.1}
     container_name: opspilot-cadvisor
@@ -149,6 +149,15 @@ services:
       - /var/run:/var/run:ro
       - /sys:/sys:ro
       - /var/lib/docker/:/var/lib/docker:ro
+    networks:
+      - opspilot-net
+
+  # 8. Blackbox Exporter 外部黑盒探针（零代码侵入探测任意业务 HTTP/TCP 存活、状态码与延迟）
+  blackbox-exporter:
+    image: ${BLACKBOX_EXPORTER_IMAGE:-prom/blackbox-exporter:v0.25.0}
+    container_name: opspilot-blackbox
+    restart: unless-stopped
+    mem_limit: 48m
     networks:
       - opspilot-net
 

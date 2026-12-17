@@ -248,8 +248,8 @@ def build_router(
         if req.auto_remediate_l1 is not None:
             cfg.auto_remediate_l1 = req.auto_remediate_l1
         if req.l1_auto_actions is not None:
-            allowed_l1 = {"clean_temp_logs", "reset_demo_chaos"}
-            cfg.l1_auto_actions = [a for a in req.l1_auto_actions if a in allowed_l1]
+            allowed_auto = {"clean_temp_logs", "reset_demo_chaos", "restart_container"}
+            cfg.l1_auto_actions = [a for a in req.l1_auto_actions if a in allowed_auto]
         db.add_audit_log(
             actor="sre-oncall",
             event_type="policy_updated",

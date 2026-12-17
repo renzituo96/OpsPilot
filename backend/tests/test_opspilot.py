@@ -417,3 +417,111 @@ def test_custom_container_zero_code_post_check(tmp_path: Path):
     assert ok is True
     assert "my-web-app" in detail
     assert "healthy" in detail
+
+
+def test_auto_remediate_whitelisted_container_restart_and_block_unmanaged(tmp_path: Path):
+    """验证开启 AI 自愈后：白名单无状态容器可自动重启闭环，未托管容器（如数据库）严禁自动重启。"""
+    kb_dir = Path(__file__).resolve().parents[2] / "knowledge_base"
+    chaos_dir = tmp_path / "chaos_disk"
+    chaos_dir.mkdir(parents=True, exist_ok=True)
+    cfg = Settings(
+        llm_mode="mock",
+        llm_api_key="",
+        database_path=tmp_path / "test_auto_restart.db",
+        knowledge_base_dir=kb_dir,
+        chaos_disk_dir=chaos_dir,
+        prometheus_url="http://127.0.0.1:19999",
+        demo_service_url="http://127.0.0.1:19998",
+        auto_remediate_l1=True,
+        l1_auto_actions=["clean_temp_logs", "reset_demo_chaos", "restart_container"],
+        remediation_cooldown_seconds=300,
+        remediation_max_per_hour=3,
+        post_check_delay_seconds=0,
+        managed_containers=["my-web-app"],
+    )
+    app = create_app(cfg, enable_reconciler=False)
+    restarted_targets: list[str] = []
+
+    class _FakeContainer:
+        def __init__(self, name: str):
+            self.name = name
+            self.status = "exited"
+            self.attrs = {"State": {"Running": False, "OOMKilled": False}}
+
+        def reload(self):
+            return None
+
+        def start(self):
+            restarted_targets.append(self.name)
+            self.status = "running"
+            self.attrs = {"State": {"Running": True, "OOMKilled": False}}
+
+        def restart(self, timeout=10):
+            restarted_targets.append(self.name)
+            self.status = "running"
+            self.attrs = {"State": {"Running": True, "OOMKilled": False}}
+
+    fake_map = {"my-web-app": _FakeContainer("my-web-app"), "prod-mysql": _FakeContainer("prod-mysql")}
+
+    class _FakeContainers:
+        def get(self, name):
+            return fake_map[name]
+
+    class _FakeDocker:
+        containers = _FakeContainers()
+
+    app.state.remediator._docker_client = _FakeDocker()
+    client = TestClient(app)
+
+    # 1) 托管白名单容器 my-web-app 宕机 -> AI 自动重启 + 复检通过 + 自动闭环
+    r1 = client.post(
+        "/api/v1/alerts/webhook",
+        json={
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "MyWebAppDown",
+                        "severity": "critical",
+                        "service": "my-web-app",
+                        "container": "my-web-app",
+                        "category": "availability",
+                    },
+                    "fingerprint": "fp-managed-down",
+                }
+            ],
+        },
+    )
+    inc1 = r1.json()["created_incidents"][0]
+    d1 = client.get(f"/api/v1/incidents/{inc1}").json()
+    assert restarted_targets == ["my-web-app"]
+    assert d1["incident"]["status"] == "resolved"
+    assert d1["remediations"][0]["status"] == "succeeded"
+    assert d1["remediations"][0]["approved_by"] == "auto-l1-policy"
+
+    # 2) 未托管容器 prod-mysql 宕机 -> 严禁自动重启，必须停留在 awaiting_approval 等待人工处置
+    r2 = client.post(
+        "/api/v1/alerts/webhook",
+        json={
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "MysqlDown",
+                        "severity": "critical",
+                        "service": "prod-mysql",
+                        "container": "prod-mysql",
+                        "category": "availability",
+                    },
+                    "fingerprint": "fp-unmanaged-down",
+                }
+            ],
+        },
+    )
+    inc2 = r2.json()["created_incidents"][0]
+    d2 = client.get(f"/api/v1/incidents/{inc2}").json()
+    assert "prod-mysql" not in restarted_targets
+    assert d2["incident"]["status"] == "awaiting_approval"
+    assert d2["remediations"][0]["status"] == "pending_approval"

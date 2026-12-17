@@ -129,19 +129,20 @@ class RemediationEngine:
             detail=f"生成修复提案 {rem_id}：动作={action}，目标={target}，风险等级={risk_level}",
         )
 
-        # 判断是否满足 L1 自动自愈策略
+        # 判断是否满足 AI 自动自愈策略（宿主机/有状态 manual_escalation 永不自动执行；
+        # 容器重启额外强校验 target 必须在 MANAGED_CONTAINERS 托管白名单内，且执行时受冷却与熔断保护）
         should_auto = (
             action != "manual_escalation"
-            and risk_level == "L1"
             and self.cfg.auto_remediate_l1
             and action in self.cfg.l1_auto_actions
+            and (action != "restart_container" or target in self.cfg.managed_containers)
         )
         if should_auto:
-            logger.info("L1 自动自愈策略命中，自动执行提案 %s (%s)", rem_id, action)
+            logger.info("AI 自动自愈策略命中，自动执行白名单提案 %s (%s -> %s)", rem_id, action, target)
             return self.approve_and_execute(
                 proposal_id=rem_id,
                 operator="auto-l1-policy",
-                comment="命中 L1 低风险白名单自动自愈策略",
+                comment="命中白名单 AI 自动自愈策略（受白名单/冷却/熔断护栏保护）",
                 is_auto=True,
             )
 

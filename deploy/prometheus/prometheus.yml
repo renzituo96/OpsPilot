@@ -42,3 +42,23 @@ scrape_configs:
   - job_name: "cadvisor"
     static_configs:
       - targets: ["cadvisor:8080"]
+
+  # 零代码侵入外部黑盒探活示例（接入自定义业务时直接追加目标 URL 或新增 job 即可）
+  - job_name: "blackbox-http"
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets:
+          - "http://demo-service:8001/health"
+        labels:
+          service: "demo-service"
+          container: "opspilot-demo-service"
+          env: "production"
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: "blackbox-exporter:9115"

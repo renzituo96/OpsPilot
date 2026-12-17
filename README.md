@@ -19,7 +19,7 @@
 
 ```mermaid
 flowchart LR
-    Biz["业务容器 / 自定义应用<br/>(暴露 /metrics 与容器日志)"] --> Prom["Prometheus + Node Exporter + cAdvisor"]
+    Biz["业务容器 / 自定义应用<br/>(零代码侵入 · Blackbox + cAdvisor)"] --> Prom["Prometheus + Blackbox + Node Exporter + cAdvisor"]
     Prom --> AM["Alertmanager"]
     AM -->|Webhook| Dedup["告警收敛降噪引擎<br/>指纹去重 + 时间窗口聚合"]
     Dedup --> Agent["AI 排障 Agent<br/>(兼容 OpenAI Tool Calling / Mock)"]
@@ -37,7 +37,7 @@ flowchart LR
 ## 核心特性
 
 1. **开箱即用的云原生可观测栈（Provisioning-as-Code）**
-   - 一键拉起 `Prometheus + Alertmanager + Grafana + Node Exporter + cAdvisor`，Grafana 启动自动装配数据源与 **2 张企业级预置大盘**（AIOps 智能排障总览 + 云原生业务与宿主机可观测性），零手动配置。
+   - 一键拉起 `Prometheus + Alertmanager + Grafana + Blackbox Exporter + Node Exporter + cAdvisor`（全栈 8 容器），Grafana 启动自动装配数据源与 **2 张企业级预置大盘**，且默认预装 `Blackbox Exporter`，接入任意自有业务零代码改动。
 2. **三层告警收敛降噪引擎**
    - 基于「指纹去重 + 同服务时间窗口关联聚合 + 严重度自动升级」，在 20 条复合告警风暴下可收敛为 1 条根因事件（**降噪率 95%**），避免告警洪峰打爆大模型 Token 预算。
 3. **确定性只读取证（拒绝大模型幻觉）**
@@ -45,9 +45,9 @@ flowchart LR
    - 原生兼容所有 OpenAI 协议模型（DeepSeek / 阿里云百炼 Qwen / 智谱 GLM / 其他兼容端点），并内置**零成本 Mock 取证模式**，无 API Key 也能完整运行与调试。
 4. **SOP-as-Code 轻量运维知识库**
    - 运维排障手册直接以普通 Markdown 存放在 `knowledge_base/` 目录，采用中英混合分词 BM25 检索，零独立向量库负担，支持 `ops kb reload` 热重载。
-5. **所见即所得的单一原生命令 + 后台自动复检核销**
-   - 拒绝黑盒一键变更带来的不安全感：`ops` 直接给出唯一透明的原生 Linux / Docker 修复命令（如 `rm -f ...`、`docker restart ...`）；运维人员核验并在终端亲手执行后，后台 **Auto-Verify Reconciler** 基于严格因果信号（磁盘水位回落、容器新启动时间戳、重置时间戳）在 **5\~10 秒内自动完成健康复检、核销提案、记录审计日志并统计 MTTR**。
-   - 同时保留 L0/L1/L2 三级权限风控与可选 L1 自动自愈开关（带容器白名单、冷却期与每小时熔断保护）。
+5. **默认开启白名单 AI 自愈 + 人工原生自动核销双保险**
+   - **白名单 AI 自动自愈（默认开启）**：对低风险可逆动作（`clean_temp_logs`、`reset_demo_chaos`）与 `MANAGED_CONTAINERS` 托管白名单内的无状态容器重启（`restart_container`）自动执行安全修复与健康复检，全程受 **容器白名单 + 300 秒冷却期 + 每小时 3 次熔断上限** 三重保护；宿主机与未托管数据库等 `manual_escalation` 始终严格转人工处理。
+   - **随时切回纯人工原生执行（`ops auto off`）**：关闭自动自愈后，`ops` 直接给出唯一透明的原生 Linux / Docker 命令，亲手执行后后台 **Auto-Verify Reconciler** 在 **5\~10 秒内自动复检、核销提案并统计 MTTR**。
 6. **清爽视图分层与数据生命周期治理（TTL）**
    - `ops` 默认只展示当前**活跃/待处置**故障，告别刷屏；历史记录分流至紧凑的 `ops history`，支持 `ops audit <事件ID>` 精准查单条故障时间线。
    - 内置 `DATA_RETENTION_DAYS=30` 自动过期淘汰与 `ops prune` 手动安全清理（自动执行 SQLite `VACUUM` 回收空间，绝不误删活跃故障）。
@@ -66,7 +66,7 @@ cd OpsPilot
 # 2. 复制并按需编辑环境变量（不填 LLM_API_KEY 默认以零成本 mock 模式启动）
 cp .env.example .env
 
-# 3. 一键构建并拉起全部 7 个容器
+# 3. 一键构建并拉起全部 8 个容器（含预装的 Blackbox Exporter）
 docker compose up -d --build
 
 # 4. （推荐）注册全局 ops 快捷命令，任意目录直接输入 ops 使用
@@ -101,7 +101,7 @@ ops resolve <事件ID> [备注]     # 【人工兜底结单】压测模拟单或
 ops audit [条数|事件ID]         # 查看审计日志（默认 10 条；传 INC-xxx 精准查单条故障时间线）
 ops prune <保留天数>            # 安全清理已闭环历史并回收空间（如 ops prune 7；传 0 清全部已闭环）
 ops stats                      # 查看告警降噪率、MTTR 与大模型引擎运行总览
-ops auto on|off                # 动态开关 L1 低风险白名单自动自愈（默认关闭，L2 始终人工处理）
+ops auto on|off                # 动态开关白名单 AI 自动自愈（默认开启；宿主机/未托管服务始终人工处理）
 ops kb / ops kb reload         # 查看或热重载 knowledge_base/*.md 排障知识库
 ```
 
