@@ -1,0 +1,394 @@
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from app.agent.rag import SOPKnowledgeBase
+from app.agent.tools import redact_sensitive
+from app.config import Settings
+from app.main import create_app
+
+
+def _make_test_app(tmp_path: Path, auto_l1: bool = False, cooldown: int = 300):
+    kb_dir = Path(__file__).resolve().parents[2] / "knowledge_base"
+    chaos_dir = tmp_path / "chaos_disk"
+    chaos_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg = Settings(
+        llm_mode="mock",
+        llm_api_key="",
+        database_path=tmp_path / "test_opspilot.db",
+        knowledge_base_dir=kb_dir,
+        chaos_disk_dir=chaos_dir,
+        prometheus_url="http://127.0.0.1:19999",
+        demo_service_url="http://127.0.0.1:19998",
+        auto_remediate_l1=auto_l1,
+        l1_auto_actions=["clean_temp_logs"],
+        remediation_cooldown_seconds=cooldown,
+        remediation_max_per_hour=2,
+        post_check_delay_seconds=0,
+        managed_containers=["opspilot-demo-service"],
+    )
+    app = create_app(cfg, enable_reconciler=False)
+    return app, chaos_dir
+
+
+def test_rag_sop_matching_and_reload(tmp_path: Path):
+    kb_dir = Path(__file__).resolve().parents[2] / "knowledge_base"
+    kb = SOPKnowledgeBase(kb_dir)
+    assert len(kb.list_documents()) == 5
+
+    oom_hits = kb.search("DemoServiceHighMemory 容器 OOMKilled 内存泄漏")
+    assert oom_hits and oom_hits[0]["filename"] == "02_memory_oom.md"
+
+    disk_hits = kb.search("DemoServiceTempDiskHigh 临时日志目录 磁盘空间")
+    assert disk_hits and disk_hits[0]["filename"] == "04_disk_pressure.md"
+
+    err_hits = kb.search("DemoServiceHighErrorRate ConnectionPoolExhaustedError 5xx")
+    assert err_hits and err_hits[0]["filename"] == "03_http_5xx_storm.md"
+
+    reload_info = kb.reload()
+    assert reload_info["count"] == 5
+
+
+def test_sensitive_log_redaction():
+    raw = "api_key=sk-1234567890abcdef password=mySecret99 token: bearer_xyz123"
+    cleaned = redact_sensitive(raw)
+    assert "sk-1234567890abcdef" not in cleaned
+    assert "mySecret99" not in cleaned
+    assert "bearer_xyz123" not in cleaned
+    assert cleaned.count("***REDACTED***") == 3
+
+
+def test_alert_storm_noise_reduction_and_resolution(tmp_path: Path):
+    app, _ = _make_test_app(tmp_path)
+    client = TestClient(app)
+
+    # 连续推送 5 批 × 4 条关联/重复告警 = 20 条原始告警
+    for batch in range(5):
+        payload = {
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": name,
+                        "severity": sev,
+                        "service": "demo-service",
+                        "container": "opspilot-demo-service",
+                        "category": cat,
+                    },
+                    "annotations": {"summary": f"批次 {batch} - {name}"},
+                    "fingerprint": f"fp-{cat}",
+                }
+                for name, sev, cat in [
+                    ("DemoServiceHighCPU", "warning", "cpu"),
+                    ("DemoServiceHighLatency", "warning", "latency"),
+                    ("DemoServiceHighErrorRate", "critical", "http_5xx"),
+                    ("DemoServiceHighMemory", "critical", "memory"),
+                ]
+            ],
+        }
+        r = client.post("/api/v1/alerts/webhook", json=payload)
+        assert r.status_code == 200
+
+    stats = client.get("/api/v1/dashboard/stats").json()
+    assert stats["total_firing_alerts"] == 20
+    assert stats["total_incidents"] == 1
+    assert stats["suppressed_alerts"] == 19
+    assert stats["noise_reduction_rate"] == 95.0
+
+    # 校验严重度已升级为 critical，且已完成 AI 诊断并留存只读工具链
+    incidents = client.get("/api/v1/incidents").json()["items"]
+    assert len(incidents) == 1
+    inc = incidents[0]
+    assert inc["severity"] == "critical"
+    assert inc["diagnosis"] is not None
+    assert len(inc["diagnosis"]["tool_traces"]) >= 2
+
+    # 推送全部 4 个指纹的 resolved 信号，验证事件自动闭环并统计 MTTR
+    resolved_payload = {
+        "status": "resolved",
+        "alerts": [
+            {
+                "status": "resolved",
+                "labels": {"alertname": name, "service": "demo-service", "severity": "warning"},
+                "fingerprint": f"fp-{cat}",
+            }
+            for name, cat in [
+                ("DemoServiceHighCPU", "cpu"),
+                ("DemoServiceHighLatency", "latency"),
+                ("DemoServiceHighErrorRate", "http_5xx"),
+                ("DemoServiceHighMemory", "memory"),
+            ]
+        ],
+    }
+    r2 = client.post("/api/v1/alerts/webhook", json=resolved_payload)
+    assert r2.status_code == 200
+    assert inc["id"] in r2.json()["resolved_incidents"]
+
+    detail = client.get(f"/api/v1/incidents/{inc['id']}").json()["incident"]
+    assert detail["status"] == "resolved"
+    assert detail["mttr_seconds"] >= 1.0
+
+
+def test_disk_alert_approval_remediation_and_post_check(tmp_path: Path):
+    app, chaos_dir = _make_test_app(tmp_path, auto_l1=False)
+    client = TestClient(app)
+
+    # 在安全隔离目录写入测试日志文件，并放一个非 .log 文件验证不会被误删
+    dummy_log = chaos_dir / "order_debug_dump_test.log"
+    dummy_log.write_bytes(b"0" * (1024 * 1024))
+    keep_file = chaos_dir / "keep_readme.txt"
+    keep_file.write_text("do not delete", encoding="utf-8")
+
+    resp = client.post(
+        "/api/v1/alerts/webhook",
+        json={
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "DemoServiceTempDiskHigh",
+                        "severity": "warning",
+                        "service": "demo-service",
+                        "container": "opspilot-demo-service",
+                        "category": "disk",
+                    },
+                    "annotations": {"summary": "业务临时日志目录占用超阈值"},
+                    "fingerprint": "fp-disk-1",
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    inc_id = resp.json()["created_incidents"][0]
+
+    detail = client.get(f"/api/v1/incidents/{inc_id}").json()
+    assert detail["incident"]["status"] == "awaiting_approval"
+    assert detail["remediations"][0]["action"] == "clean_temp_logs"
+    assert detail["remediations"][0]["risk_level"] == "L1"
+
+    rem_id = detail["remediations"][0]["id"]
+    # 防呆校验：传入错误动作名必须被拒绝，防止误操作
+    bad_resp = client.post(
+        f"/api/v1/remediations/{rem_id}/approve",
+        json={"operator": "tester", "expected_action": "restart_container"},
+    )
+    assert bad_resp.status_code == 400
+    assert "防呆校验失败" in bad_resp.json()["detail"]
+
+    approve_resp = client.post(
+        f"/api/v1/remediations/{rem_id}/approve",
+        json={"operator": "tester", "comment": "确认清理隔离日志", "expected_action": "clean_temp_logs"},
+    )
+    assert approve_resp.status_code == 200
+    body = approve_resp.json()
+    assert body["remediation"]["status"] == "succeeded"
+    assert body["remediation"]["post_check_status"] == "passed"
+    assert body["incident"]["status"] == "resolved"
+    assert not dummy_log.exists()
+    assert keep_file.exists()
+
+
+def test_l1_auto_remediation_and_guardrail_protection(tmp_path: Path):
+    app, chaos_dir = _make_test_app(tmp_path, auto_l1=True, cooldown=300)
+    client = TestClient(app)
+
+    # 1) L1 自动自愈：收到磁盘告警后无需人工审批即自动清理并闭环
+    (chaos_dir / "auto_clean.log").write_bytes(b"x" * 2048)
+    r1 = client.post(
+        "/api/v1/alerts/webhook",
+        json={
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "DemoServiceTempDiskHigh",
+                        "severity": "warning",
+                        "service": "demo-service",
+                        "category": "disk",
+                    },
+                    "fingerprint": "fp-disk-auto-1",
+                }
+            ],
+        },
+    )
+    inc1_id = r1.json()["created_incidents"][0]
+    d1 = client.get(f"/api/v1/incidents/{inc1_id}").json()
+    assert d1["incident"]["status"] == "resolved"
+    assert d1["remediations"][0]["approved_by"] == "auto-l1-policy"
+    assert not (chaos_dir / "auto_clean.log").exists()
+
+    # 2) 冷却期护栏：短时间内第二次触发同目标 clean_temp_logs 必须被护栏拦截
+    (chaos_dir / "auto_clean_2.log").write_bytes(b"x" * 2048)
+    r2 = client.post(
+        "/api/v1/alerts/webhook",
+        json={
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "DemoServiceTempDiskHigh",
+                        "severity": "warning",
+                        "service": "demo-service",
+                        "category": "disk",
+                    },
+                    "fingerprint": "fp-disk-auto-2",
+                }
+            ],
+        },
+    )
+    inc2_id = r2.json()["created_incidents"][0]
+    d2 = client.get(f"/api/v1/incidents/{inc2_id}").json()
+    assert d2["remediations"][0]["status"] == "blocked_guardrail"
+    assert "冷却期保护" in d2["remediations"][0]["execution_output"]
+
+    # 3) 容器白名单护栏：严禁重启不在 MANAGED_CONTAINERS 中的容器
+    guard_err = app.state.remediator._check_guardrails("restart_container", "opspilot-prometheus")
+    assert guard_err is not None
+    assert "不在托管白名单" in guard_err
+
+
+def test_api_root_health_and_grafana_prometheus_metrics(tmp_path: Path):
+    app, _ = _make_test_app(tmp_path)
+    client = TestClient(app)
+
+    assert client.get("/health").status_code == 200
+    root_body = client.get("/").json()
+    assert root_body["service"] == "OpsPilot AIOps Backend"
+
+    # 写入 1 条告警后校验 /metrics 暴露面向 Grafana 的实时指标与事件信息表
+    client.post(
+        "/api/v1/alerts/webhook",
+        json={
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {"alertname": "DemoServiceHighCPU", "service": "demo-service", "severity": "warning"},
+                    "annotations": {"summary": "CPU 过高测试"},
+                    "fingerprint": "fp-grafana-test",
+                }
+            ],
+        },
+    )
+    metrics_resp = client.get("/metrics")
+    assert metrics_resp.status_code == 200
+    assert "opspilot_noise_reduction_percent" in metrics_resp.text
+    assert "opspilot_firing_alerts_count" in metrics_resp.text
+    assert "opspilot_recent_incident_info" in metrics_resp.text
+
+
+def test_auto_verify_reconciler_detects_native_fix_without_false_positive(tmp_path: Path):
+    app, chaos_dir = _make_test_app(tmp_path, auto_l1=False)
+    client = TestClient(app)
+
+    # 1) 防误判验证：目录原本为空（0MB）时收到磁盘告警，巡检器不得误核销
+    r_empty = client.post(
+        "/api/v1/alerts/webhook",
+        json={
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {"alertname": "DemoServiceTempDiskHigh", "service": "empty-svc", "category": "disk"},
+                    "annotations": {"summary": "压测假告警"},
+                    "fingerprint": "fp-empty-disk",
+                }
+            ],
+        },
+    )
+    inc_empty = r_empty.json()["created_incidents"][0]
+    assert app.state.remediator.reconcile_pending_proposals() == []
+    assert client.get(f"/api/v1/incidents/{inc_empty}").json()["incident"]["status"] == "awaiting_approval"
+
+    # 2) 真实因果自动核销：写入 12MB 临时日志 -> 触发告警 -> 巡检未清理前不核销 -> 原生删除后自动核销闭环
+    big_log = chaos_dir / "native_clean_test.log"
+    big_log.write_bytes(b"0" * (12 * 1024 * 1024))
+    r_real = client.post(
+        "/api/v1/alerts/webhook",
+        json={
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {"alertname": "DemoServiceTempDiskHigh", "service": "demo-service", "category": "disk"},
+                    "annotations": {"summary": "真实日志堆积"},
+                    "fingerprint": "fp-real-disk",
+                }
+            ],
+        },
+    )
+    inc_real = r_real.json()["created_incidents"][0]
+    rem_real = client.get(f"/api/v1/incidents/{inc_real}").json()["remediations"][0]["id"]
+
+    # 未清理前巡检不会误关闭
+    assert app.state.remediator.reconcile_pending_proposals() == []
+
+    # 模拟运维人员在终端亲手执行原生命令 rm -f
+    big_log.unlink()
+    verified = app.state.remediator.reconcile_pending_proposals()
+    assert rem_real in verified
+
+    detail = client.get(f"/api/v1/incidents/{inc_real}").json()
+    assert detail["incident"]["status"] == "resolved"
+    assert detail["incident"]["mttr_seconds"] >= 1.0
+    assert detail["remediations"][0]["status"] == "succeeded"
+    assert detail["remediations"][0]["approved_by"] == "auto-verify-reconciler"
+    assert detail["remediations"][0]["post_check_status"] == "passed"
+
+
+def test_active_only_filter_audit_filter_and_safe_prune(tmp_path: Path):
+    app, _ = _make_test_app(tmp_path, auto_l1=False)
+    client = TestClient(app)
+
+    # 创建 2 个不同服务的事件：1 个保持活跃，1 个手动闭环
+    r1 = client.post(
+        "/api/v1/alerts/webhook",
+        json={
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {"alertname": "DemoServiceHighCPU", "service": "svc-active", "category": "cpu"},
+                    "fingerprint": "fp-active-1",
+                }
+            ],
+        },
+    )
+    inc_active = r1.json()["created_incidents"][0]
+
+    r2 = client.post(
+        "/api/v1/alerts/webhook",
+        json={
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {"alertname": "DemoServiceDown", "service": "svc-closed", "category": "availability"},
+                    "fingerprint": "fp-closed-1",
+                }
+            ],
+        },
+    )
+    inc_closed = r2.json()["created_incidents"][0]
+    assert client.post(f"/api/v1/incidents/{inc_closed}/resolve").status_code == 200
+
+    # 验证活跃/历史筛选
+    active_items = client.get("/api/v1/incidents?active_only=true").json()["items"]
+    assert [x["id"] for x in active_items] == [inc_active]
+    resolved_items = client.get("/api/v1/incidents?status=resolved").json()["items"]
+    assert [x["id"] for x in resolved_items] == [inc_closed]
+
+    # 验证按事件 ID 精准过滤审计日志
+    active_logs = client.get(f"/api/v1/audit-logs?incident_id={inc_active}").json()["items"]
+    assert active_logs and all(row["incident_id"] == inc_active for row in active_logs)
+
+    # 验证 prune 0 仅清理已闭环记录，活跃故障必须完好保留
+    prune_res = client.post("/api/v1/maintenance/prune?days=0").json()
+    assert prune_res["deleted_incidents"] == 1
+    assert client.get(f"/api/v1/incidents/{inc_closed}").status_code == 404
+    assert client.get(f"/api/v1/incidents/{inc_active}").status_code == 200

@@ -1,0 +1,161 @@
+services:
+  # 1. 模拟企业业务微服务（暴露 /metrics 与日志，受严格资源限制方便安全演练）
+  demo-service:
+    build:
+      context: ./demo-service
+    container_name: opspilot-demo-service
+    restart: unless-stopped
+    cpus: "0.50"
+    mem_limit: 192m
+    memswap_limit: 192m
+    ports:
+      - "8001:8001"
+    environment:
+      - TZ=Asia/Shanghai
+      - CHAOS_DISK_DIR=/tmp/chaos_disk
+      - MEMORY_LIMIT_MB=192
+    volumes:
+      - ./data/chaos_disk:/tmp/chaos_disk
+    labels:
+      com.opspilot.managed: "true"
+      com.opspilot.service: "demo-service"
+    networks:
+      - opspilot-net
+
+  # 2. OpsPilot 核心后端（告警降噪 + AI 排障 Agent + 轻量 RAG + 安全自愈 API）
+  opspilot-backend:
+    build:
+      context: ./backend
+    container_name: opspilot-backend
+    restart: unless-stopped
+    mem_limit: 256m
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - TZ=Asia/Shanghai
+      - PROMETHEUS_URL=http://prometheus:9090
+      - DEMO_SERVICE_URL=http://demo-service:8001
+      - DATABASE_PATH=/app/data/opspilot.db
+      - KNOWLEDGE_BASE_DIR=/app/knowledge_base
+      - CHAOS_DISK_DIR=/app/chaos_disk
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./knowledge_base:/app/knowledge_base:ro
+      - ./data/opspilot:/app/data
+      - ./data/chaos_disk:/app/chaos_disk
+    depends_on:
+      - prometheus
+      - demo-service
+    networks:
+      - opspilot-net
+
+  # 3. Grafana 企业级可视化大盘（自动装配 Prometheus 数据源与 2 张 AIOps/基础设施大盘）
+  grafana:
+    image: ${GRAFANA_IMAGE:-grafana/grafana:11.4.0}
+    container_name: opspilot-grafana
+    restart: unless-stopped
+    mem_limit: 192m
+    ports:
+      - "3000:3000"
+    environment:
+      - TZ=Asia/Shanghai
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-opspilot123}
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_AUTH_ANONYMOUS_ENABLED=false
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/dashboards/01_aiops_overview.json
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+      - opspilot-backend
+    networks:
+      - opspilot-net
+
+  # 3. Prometheus 监控指标采集与告警规则引擎
+  prometheus:
+    image: ${PROMETHEUS_IMAGE:-prom/prometheus:v2.55.1}
+    container_name: opspilot-prometheus
+    restart: unless-stopped
+    mem_limit: 256m
+    ports:
+      - "9090:9090"
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=3d"
+      - "--storage.tsdb.retention.size=256MB"
+      - "--web.enable-lifecycle"
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/prometheus/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
+      - prometheus-data:/prometheus
+    networks:
+      - opspilot-net
+
+  # 4. Alertmanager 告警路由与 Webhook 推送
+  alertmanager:
+    image: ${ALERTMANAGER_IMAGE:-prom/alertmanager:v0.27.0}
+    container_name: opspilot-alertmanager
+    restart: unless-stopped
+    mem_limit: 96m
+    ports:
+      - "9093:9093"
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    volumes:
+      - ./deploy/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    networks:
+      - opspilot-net
+
+  # 5. Node Exporter 宿主机系统指标采集
+  node-exporter:
+    image: ${NODE_EXPORTER_IMAGE:-prom/node-exporter:v1.8.2}
+    container_name: opspilot-node-exporter
+    restart: unless-stopped
+    mem_limit: 48m
+    pid: host
+    command:
+      - "--path.procfs=/host/proc"
+      - "--path.sysfs=/host/sys"
+      - "--path.rootfs=/rootfs"
+      - "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)"
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    networks:
+      - opspilot-net
+
+  # 6. cAdvisor 容器资源指标采集
+  cadvisor:
+    image: ${CADVISOR_IMAGE:-gcr.io/cadvisor/cadvisor:v0.49.1}
+    container_name: opspilot-cadvisor
+    restart: unless-stopped
+    mem_limit: 128m
+    privileged: true
+    command:
+      - "--housekeeping_interval=15s"
+      - "--docker_only=true"
+      - "--store_container_labels=false"
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    networks:
+      - opspilot-net
+
+networks:
+  opspilot-net:
+    driver: bridge
+
+volumes:
+  prometheus-data:
+  grafana-data:

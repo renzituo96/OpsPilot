@@ -1,0 +1,356 @@
+{
+  "uid": "opspilot-aiops-overview",
+  "title": "OpsPilot - AIOps 智能告警降噪与 AI 排障总览",
+  "tags": ["opspilot", "aiops", "sre"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "gauge",
+      "title": "告警收敛降噪率",
+      "gridPos": { "h": 5, "w": 4, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "opspilot_noise_reduction_percent", "refId": "A", "instant": true }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "decimals": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null },
+              { "color": "orange", "value": 30 },
+              { "color": "green", "value": 70 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "showThresholdLabels": false,
+        "showThresholdMarkers": true
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "原始触发告警总数",
+      "gridPos": { "h": 5, "w": 4, "x": 4, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "opspilot_firing_alerts_count", "refId": "A", "instant": true }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "light-blue", "value": null }] }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "area"
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "收敛后故障事件 (Incidents)",
+      "gridPos": { "h": 5, "w": 4, "x": 8, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "opspilot_incidents_count", "refId": "A", "instant": true }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "purple", "value": null }] }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "area"
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "待处置修复提案",
+      "gridPos": { "h": 5, "w": 4, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "opspilot_pending_approvals_count", "refId": "A", "instant": true }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 },
+              { "color": "red", "value": 3 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "background",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "平均 AI 诊断耗时",
+      "gridPos": { "h": 5, "w": 4, "x": 16, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "opspilot_avg_diagnosis_seconds", "refId": "A", "instant": true }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 1,
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "平均故障恢复时间 (MTTR)",
+      "gridPos": { "h": 5, "w": 4, "x": 20, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "opspilot_avg_mttr_seconds", "refId": "A", "instant": true }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 180 },
+              { "color": "red", "value": 600 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "告警收敛降噪趋势（原始告警 vs 抑制数 vs 收敛事件）",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "opspilot_firing_alerts_count", "legendFormat": "原始触发告警", "refId": "A" },
+        { "expr": "opspilot_suppressed_alerts_count", "legendFormat": "已抑制噪音告警", "refId": "B" },
+        { "expr": "opspilot_incidents_count", "legendFormat": "收敛后事件数", "refId": "C" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "lineWidth": 2, "fillOpacity": 15, "drawStyle": "line" }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom" }
+      }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "事件闭环与三级自愈执行统计",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "opspilot_active_incidents_count", "legendFormat": "活跃故障事件", "refId": "A" },
+        { "expr": "opspilot_resolved_incidents_count", "legendFormat": "已闭环事件", "refId": "B" },
+        { "expr": "opspilot_auto_remediated_count", "legendFormat": "L1 自动自愈成功", "refId": "C" },
+        { "expr": "opspilot_manual_remediated_count", "legendFormat": "人工审批自愈成功", "refId": "D" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "lineWidth": 2, "fillOpacity": 15, "drawStyle": "line" }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom" }
+      }
+    },
+    {
+      "id": 9,
+      "type": "table",
+      "title": "实时收敛事件与 AI 根因诊断总览表（最近 15 条）",
+      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "opspilot_recent_incident_info",
+          "format": "table",
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "sortBy",
+          "options": {
+            "fields": {},
+            "sort": [{ "desc": true, "field": "Value" }]
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Value": true,
+              "__name__": true,
+              "container": true,
+              "exported_service": true,
+              "instance": true,
+              "job": true,
+              "service": true
+            },
+            "indexByName": {
+              "incident_id": 0,
+              "severity": 1,
+              "status": 2,
+              "target_service": 3,
+              "raw_alerts": 4,
+              "risk_level": 5,
+              "action": 6,
+              "proposal_id": 7,
+              "summary": 8
+            },
+            "renameByName": {
+              "incident_id": "事件 ID",
+              "severity": "级别",
+              "status": "状态",
+              "target_service": "受影响服务",
+              "raw_alerts": "收敛告警数",
+              "risk_level": "风险分级",
+              "action": "AI 建议动作",
+              "proposal_id": "提案 ID",
+              "summary": "AI 根因摘要"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "align": "left", "cellOptions": { "type": "auto" }, "inspect": true }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "级别" },
+            "properties": [
+              { "id": "custom.width", "value": 90 },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "critical": { "text": "CRITICAL", "color": "red" },
+                      "warning": { "text": "WARNING", "color": "orange" },
+                      "info": { "text": "INFO", "color": "blue" }
+                    }
+                  }
+                ]
+              },
+              { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "basic" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "状态" },
+            "properties": [
+              { "id": "custom.width", "value": 135 },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "resolved": { "text": "已闭环", "color": "green" },
+                      "awaiting_approval": { "text": "待人工审批", "color": "orange" },
+                      "diagnosing": { "text": "AI 取证中", "color": "purple" },
+                      "remediating": { "text": "自愈执行中", "color": "blue" },
+                      "open": { "text": "待处理", "color": "yellow" }
+                    }
+                  }
+                ]
+              },
+              { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "basic" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "事件 ID" },
+            "properties": [{ "id": "custom.width", "value": 165 }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "提案 ID" },
+            "properties": [{ "id": "custom.width", "value": 165 }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "风险分级" },
+            "properties": [{ "id": "custom.width", "value": 90 }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "收敛告警数" },
+            "properties": [{ "id": "custom.width", "value": 95 }]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "footer": { "show": false }
+      }
+    },
+    {
+      "id": 10,
+      "type": "text",
+      "title": "SRE 命令行速查（清爽活跃视图 + 单一原生命令 + 自动核销，输入 ops help 查看全部）",
+      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 21 },
+      "options": {
+        "mode": "markdown",
+        "content": "Grafana 专注企业级可观测与 AIOps 实时可视化；终端输入 `ops` 默认**只看当前活跃故障**与唯一原生修复命令，亲手执行后 **5~10 秒内后台自动复检核销并统计 MTTR**：\n\n```bash\nops help                       # 显示全部 ops 命令及常见使用场景对照\nops                            # 只看当前【活跃/待处置】故障卡片与唯一原生修复命令\nops history [条数]              # 紧凑查看历史已闭环记录（默认最近 10 条，告别刷屏）\nops show <事件ID>               # 查看完整 AI 根因报告与每一步只读取证工具链\nops reject <提案ID> [原因]      # 【否决 AI 方案】认为建议不合适时驳回提案，消除提醒并留痕\nops resolve <事件ID> [备注]     # 【人工兜底结单】压测单或特殊人工单未自动关闭时，手动关单算 MTTR\nops audit [条数|事件ID] | ops prune <天数> | ops stats | ops auto on|off | ops kb reload\n```"
+      }
+    }
+  ]
+}

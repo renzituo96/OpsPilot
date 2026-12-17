@@ -1,0 +1,30 @@
+# Environment & Secrets
+.env
+*.pem
+*.key
+*_ed25519
+*_ed25519.pub
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.coverage
+
+# Runtime Data
+data/
+*.db
+*.sqlite3
+*.log
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Personal Career Prep Notes (keep local only)
+docs/简历模板与面试高频问答.md
