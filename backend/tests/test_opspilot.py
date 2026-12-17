@@ -392,3 +392,28 @@ def test_active_only_filter_audit_filter_and_safe_prune(tmp_path: Path):
     assert prune_res["deleted_incidents"] == 1
     assert client.get(f"/api/v1/incidents/{inc_closed}").status_code == 404
     assert client.get(f"/api/v1/incidents/{inc_active}").status_code == 200
+
+
+def test_custom_container_zero_code_post_check(tmp_path: Path):
+    """验证任意零侵入自定义业务容器重启后不依赖 demo-service/health，直接经 Docker API 复检通过。"""
+    app, _ = _make_test_app(tmp_path, auto_l1=False)
+
+    class _FakeContainer:
+        attrs = {"State": {"Running": True, "OOMKilled": False, "Health": {"Status": "healthy"}}}
+
+        def reload(self):
+            return None
+
+    class _FakeContainers:
+        def get(self, name):
+            assert name == "my-web-app"
+            return _FakeContainer()
+
+    class _FakeDocker:
+        containers = _FakeContainers()
+
+    app.state.remediator._docker_client = _FakeDocker()
+    ok, detail = app.state.remediator._post_check("restart_container", target="my-web-app", skip_delay=True)
+    assert ok is True
+    assert "my-web-app" in detail
+    assert "healthy" in detail

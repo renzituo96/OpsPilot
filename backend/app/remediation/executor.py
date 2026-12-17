@@ -283,7 +283,7 @@ class RemediationEngine:
             return updated  # type: ignore[return-value]
 
         # 执行恢复复检（Post-Check）
-        post_ok, post_detail = self._post_check(action)
+        post_ok, post_detail = self._post_check(action, target=target)
         updated = self.db.update_remediation(
             proposal_id,
             status="succeeded",
@@ -416,18 +416,45 @@ class RemediationEngine:
                         pass
         return round(total_bytes / (1024 * 1024), 2)
 
-    def _post_check(self, action: str, skip_delay: bool = False) -> tuple[bool, str]:
+    def _post_check(
+        self, action: str, target: str = "", skip_delay: bool = False
+    ) -> tuple[bool, str]:
         if action == "clean_temp_logs":
             total_mb = self._get_chaos_disk_mb()
             if total_mb < 10.0:
                 return True, f"复检通过：隔离日志目录当前占用仅 {total_mb} MB（< 10MB 安全线）。"
             return False, f"复检未通过：隔离目录仍占用 {total_mb} MB，请人工检查非 .log/.tmp 大文件。"
 
-        # 容器重启或故障重置后等待服务就绪并探活 /health
+        # 容器重启或故障重置后等待服务就绪
         if not skip_delay:
             delay = max(0, min(self.cfg.post_check_delay_seconds, 12))
             if delay > 0:
                 time.sleep(delay)
+
+        # 通用零侵入复检：对于任意自定义业务容器（非内置 demo-service），直接通过 Docker API 核验运行态与健康状态
+        if action == "restart_container" and target and target != "opspilot-demo-service":
+            client = self._get_docker()
+            if client is None:
+                return False, f"复检失败：Docker Socket 不可用，无法核验容器 `{target}` 状态。"
+            try:
+                container = client.containers.get(target)
+                container.reload()
+                state = container.attrs.get("State", {})
+                running = bool(state.get("Running", False))
+                oom_killed = bool(state.get("OOMKilled", False))
+                health_status = (state.get("Health") or {}).get("Status", "")
+                if running and not oom_killed and health_status != "unhealthy":
+                    health_hint = f"，Docker Health={health_status}" if health_status else ""
+                    return (
+                        True,
+                        f"复检通过：自定义业务容器 `{target}` 已恢复 running 状态（OOMKilled=false{health_hint}）。",
+                    )
+                return (
+                    False,
+                    f"复检未通过：容器 `{target}` 当前 running={running}, oom_killed={oom_killed}, health={health_status or 'none'}。",
+                )
+            except Exception as exc:
+                return False, f"复检获取容器 `{target}` 状态失败: {exc}"
 
         health_url = f"{self.cfg.demo_service_url}/health"
         try:
@@ -457,10 +484,11 @@ class RemediationEngine:
             raise ValueError(f"提案当前状态为 {proposal['status']}，无需重复核销")
 
         action = proposal["action"]
+        target = proposal["target"]
         inc_id = proposal["incident_id"]
         risk_level = proposal["risk_level"]
 
-        post_ok, post_detail = self._post_check(action, skip_delay=skip_delay)
+        post_ok, post_detail = self._post_check(action, target=target, skip_delay=skip_delay)
         if not post_ok:
             return False, {**proposal, "post_check_status": "failed", "post_check_detail": post_detail}
 

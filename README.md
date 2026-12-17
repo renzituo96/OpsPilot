@@ -126,7 +126,7 @@ bash scripts/chaos/cleanup_all.sh              # 一键清理全部演练故障�
 ## 完整文档索引
 
 - **[部署与使用指南](docs/部署与使用指南.md)**：服务器准备、国内镜像加速、多厂商大模型 API 配置、`ops` 实操示范、ChatOps 通知接入与常见问题排查。
-- **[接入自定义业务指南](docs/接入自定义业务指南.md)**：手把手教你接入自己的 Nginx、Redis、Java/Python/Go 微服务、自定义告警规则与专属业务 SOP 知识库。
+- **[接入自定义业务指南](docs/接入自定义业务指南.md)**：**100% 零代码侵入**接入任意已有业务（依托 `cAdvisor` + Docker 日志 + `Blackbox Exporter` 外部黑盒探活与官方中间件 Exporter），全程不改业务源代码一行。
 - **[架构与设计说明](docs/架构与设计说明.md)**：项目目录结构、核心数据流、告警收敛算法、防幻觉取证机制、Auto-Verify Reconciler 原理与资源预算。
 
 ***
