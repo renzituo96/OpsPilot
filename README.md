@@ -38,23 +38,21 @@ flowchart LR
 git clone https://github.com/renzituo96/OpsPilot.git /opt/opspilot
 cd /opt/opspilot && cp .env.example .env && chmod 600 .env
 ```
-按需编辑 `.env`（**不填任何 Key 也可直接用内置 `mock` 模式启动体验**）：
+按需编辑 `.env`（常用项均已留空直接填写即可；**全部留空也能以零成本 `mock` 模式正常启动**）：
 ```ini
-# 1) 接入大模型（DeepSeek / 通义千问 / 智谱等任意 OpenAI 兼容接口）
-LLM_MODE=llm
+# 1) 接入大模型（DeepSeek / 通义千问 / 智谱等 OpenAI 兼容接口；填上 Key 即自动启用）
 LLM_BASE_URL=https://api.deepseek.com/v1
 LLM_MODEL=deepseek-chat
 LLM_API_KEY=sk-你的密钥
 
-# 2) 接入飞书长连接机器人（推荐，无需公网域名/端口；钉钉/企微 Webhook 见 .env.example）
+# 2) 接入飞书长连接机器人（推荐，无需公网域名/端口；钉钉/企微备选见 .env.example）
 FEISHU_APP_ID=cli_你的AppID
 FEISHU_APP_SECRET=你的AppSecret
 
-# 3) 国内机器可选镜像加速
-GRAFANA_IMAGE=docker.m.daocloud.io/grafana/grafana:11.4.0
-CADVISOR_IMAGE=gcr.m.daocloud.io/cadvisor/cadvisor:v0.49.1
-BLACKBOX_EXPORTER_IMAGE=docker.m.daocloud.io/prom/blackbox-exporter:v0.25.0
+# 3) 按需填写允许自动重启的无状态业务容器名（数据库切勿填入）
+MANAGED_CONTAINERS=
 ```
+> 国内服务器如拉取镜像超时，取消 `.env` 底部「2.4 国内云服务器镜像加速覆盖」几行 `#` 注释即可。
 
 ### 2. 一键启动全部 7 个容器
 ```bash
@@ -104,6 +102,7 @@ curl -X POST http://127.0.0.1:9090/-/reload
 ### 3. 按需配置白名单与专属业务 SOP
 - **托管容器白名单**：仅将**无状态应用容器**填入 `.env` 的 `MANAGED_CONTAINERS=my-web-app,my-api` 后执行 `docker compose up -d opspilot-backend`；**MySQL/Redis 等有状态数据库不要加入白名单**，始终保持人工处理。
 - **专属业务 SOP（可选）**：在 `knowledge_base/` 新增 `06_my_web_app.md` 写明排查规范，**保存后 5 秒自动热重载**（无需重启）。
+- 完整多场景接入（TCP/跨主机）、SOP 编写技巧与自愈护栏调优详见 **[平台接入与进阶配置指南](docs/平台接入与进阶配置指南.md)**。
 
 ---
 
@@ -129,17 +128,19 @@ cd backend && PYTHONPATH=. pytest -v tests/test_opspilot.py
 
 ---
 
-## 四、项目结构与延伸学习手册
+## 四、项目结构与配套文档
 
+- **[平台接入与进阶配置指南](docs/平台接入与进阶配置指南.md)**：业务接入后的完整实操教程（HTTP/TCP/跨主机接入、手把手搭建 SOP 知识库与 BM25 命中技巧、容器白名单自愈与冷却/熔断调优、告警防抖与 FAQ）。
 - **[原生 Linux 与生产排障实战手册](docs/原生Linux与生产排障实战手册.md)**：面向日常学习与真实值班的纯原生 SRE 内功指南（宿主机 60 秒体检、`journalctl`/Docker 日志检索与安全 `truncate` 清理、CPU/OOM/磁盘/5xx/宕机/网络 6 大故障纯手工排查 SOP 与高频命令口袋表）。
 
 ```text
 OpsPilot/
 ├── docker-compose.yml            # 一键编排 7 个纯生产可观测与 AIOps 容器
-├── .env.example                  # 大模型、飞书长连接、白名单风控环境变量模板
+├── .env.example                  # 大模型、飞书长连接、白名单风控环境变量模板（需填项全留空）
 ├── deploy/                       # Prometheus / Alertmanager / Grafana 预置配置
 ├── backend/                      # FastAPI + SQLite + AI Agent + 飞书长连接 + 自动化测试
 ├── knowledge_base/               # 5 篇通用云原生 SOP 手册（纯 Markdown，5s 自动热重载）
 └── docs/
+    ├── 平台接入与进阶配置指南.md
     └── 原生Linux与生产排障实战手册.md
 ```

@@ -1029,3 +1029,36 @@ def test_natural_language_toggle_auto_and_prune_interactive_buttons(tmp_path: Pa
             raw_content=json.dumps({"text": "@_user_1 现在自动自愈开着吗？"}),
         )
         assert r_q is not None and r_q.get("action_buttons") is None
+
+
+def test_empty_env_values_fall_back_safely(monkeypatch):
+    """验证 .env 中各类配置留空（KEY=）时不会触发解析崩溃，且填 Key 后自动启用 llm 模式。"""
+    for k in (
+        "LLM_MODE",
+        "LLM_BASE_URL",
+        "LLM_MODEL",
+        "LLM_API_KEY",
+        "LLM_TIMEOUT_SECONDS",
+        "LLM_TEMPERATURE",
+        "AUTO_REMEDIATE_L1",
+        "REMEDIATION_COOLDOWN_SECONDS",
+        "MANAGED_CONTAINERS",
+        "CHATOPS_PROVIDER",
+    ):
+        monkeypatch.setenv(k, "")
+
+    cfg = Settings()
+    assert cfg.llm_timeout_seconds == 45
+    assert cfg.llm_temperature == 0.2
+    assert cfg.auto_remediate_l1 is True
+    assert cfg.remediation_cooldown_seconds == 300
+    assert cfg.managed_containers == []
+    assert cfg.effective_llm_mode == "mock"
+
+    monkeypatch.setenv("LLM_API_KEY", "sk-unit-test-only")
+    cfg2 = Settings()
+    assert cfg2.effective_llm_mode == "llm"
+
+    monkeypatch.setenv("LLM_MODE", "mock")
+    cfg3 = Settings()
+    assert cfg3.effective_llm_mode == "mock"
