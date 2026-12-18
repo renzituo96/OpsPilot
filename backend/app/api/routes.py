@@ -1,6 +1,4 @@
-import json
 import logging
-import time
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Request
@@ -22,6 +20,7 @@ from app.notify.chatops import (
     verify_dingtalk_signature,
     verify_shared_token,
 )
+from app.notify.feishu_cards import parse_feishu_text_content
 from app.remediation.executor import RemediationEngine
 
 logger = logging.getLogger("opspilot.api")
@@ -164,26 +163,13 @@ def build_router(
     def resolve_incident_manually(
         incident_id: str, req: ApprovalRequest | None = None
     ) -> dict[str, Any]:
-        inc = db.get_incident(incident_id)
-        if not inc:
-            raise HTTPException(status_code=404, detail=f"事件 {incident_id} 不存在")
         operator = req.operator if req else "sre-oncall"
         comment = req.comment if req else "人工核验业务已恢复"
-        now = time.time()
-        mttr = round(max(1.0, now - inc["created_at"]), 1)
-        updated = db.update_incident(
-            incident_id,
-            status="resolved",
-            resolved_at=now,
-            mttr_seconds=mttr,
-            updated_at=now,
+        updated, _ = db.resolve_incident(
+            incident_id, operator=operator, comment=comment, detail_prefix="人工关闭事件"
         )
-        db.add_audit_log(
-            actor=operator,
-            event_type="incident_resolved",
-            incident_id=incident_id,
-            detail=f"人工关闭事件 {incident_id}，MTTR = {mttr}s。备注：{comment}",
-        )
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"事件 {incident_id} 不存在")
         return {"status": "ok", "incident": updated}
 
     @router.get("/remediations")
@@ -358,14 +344,7 @@ def build_router(
 
         event = body.get("event") or {}
         msg = event.get("message") or {}
-        content_raw = msg.get("content") or ""
-        text = content_raw
-        try:
-            parsed = json.loads(content_raw)
-            if isinstance(parsed, dict) and "text" in parsed:
-                text = str(parsed["text"])
-        except Exception:
-            pass
+        text = parse_feishu_text_content(msg.get("content"))
 
         sender_id = (
             ((event.get("sender") or {}).get("sender_id") or {}).get("open_id") or "feishu-sre"

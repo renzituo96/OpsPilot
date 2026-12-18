@@ -113,15 +113,18 @@ class DiagnosticAgent:
         )
         return report
 
-    def _diagnose_with_llm(
-        self, incident: dict[str, Any], raw_alerts: list[dict[str, Any]], start: float
-    ) -> DiagnosisReport:
-        client = OpenAI(
+    def _create_openai_client(self):
+        return OpenAI(
             api_key=self.cfg.llm_api_key,
             base_url=self.cfg.llm_base_url,
             timeout=self.cfg.llm_timeout_seconds,
             max_retries=0,
         )
+
+    def _diagnose_with_llm(
+        self, incident: dict[str, Any], raw_alerts: list[dict[str, Any]], start: float
+    ) -> DiagnosisReport:
+        client = self._create_openai_client()
 
         alert_briefs = [
             {
@@ -484,12 +487,7 @@ class DiagnosticAgent:
         return self._chat_fallback(question, ctx)
 
     def _chat_with_llm(self, question: str, ctx: dict[str, Any]) -> dict[str, Any]:
-        client = OpenAI(
-            api_key=self.cfg.llm_api_key,
-            base_url=self.cfg.llm_base_url,
-            timeout=self.cfg.llm_timeout_seconds,
-            max_retries=0,
-        )
+        client = self._create_openai_client()
         ctx_json = json.dumps(ctx, ensure_ascii=False)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": CHAT_SYSTEM_PROMPT},

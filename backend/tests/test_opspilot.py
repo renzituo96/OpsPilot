@@ -800,10 +800,34 @@ def test_auto_remediation_mttr_in_card_and_reconciler_no_race(tmp_path: Path):
         assert notifier._post_card("Test", "Body") is False
 
 
+def _make_feishu_mock_post(calls: list[tuple[str, dict]] | None = None, msg_id: str = "om_reply_1"):
+    """测试共用：拦截发往 open.feishu.cn 的 POST 请求，透传本地 TestClient 请求。"""
+    from unittest.mock import MagicMock
+    import httpx
+
+    orig_post = httpx.Client.post
+
+    def _fake_post(self_cli, url, *args, **kwargs):
+        url_str = str(url)
+        if "open.feishu.cn" not in url_str:
+            return orig_post(self_cli, url, *args, **kwargs)
+        if calls is not None:
+            calls.append((url_str, kwargs.get("json") or {}))
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        if "tenant_access_token" in url_str:
+            resp.json.return_value = {"code": 0, "tenant_access_token": "t-mock-token", "expire": 7200}
+        else:
+            resp.json.return_value = {"code": 0, "msg": "success", "data": {"message_id": msg_id}}
+        return resp
+
+    return _fake_post
+
+
 def test_feishu_app_long_connection_auto_bind_and_unified_card(tmp_path: Path):
     """验证飞书企业自建应用长连接：自动绑定群聊、原消息回复卡片、防重放与单机器人统一主动推告警。"""
     import json
-    from unittest.mock import MagicMock, patch
+    from unittest.mock import patch
 
     kb_dir = Path(__file__).resolve().parents[2] / "knowledge_base"
     chaos_dir = tmp_path / "chaos_disk"
@@ -830,25 +854,9 @@ def test_feishu_app_long_connection_auto_bind_and_unified_card(tmp_path: Path):
     client = TestClient(app)
     ws_runner = app.state.feishu_ws
 
-    import httpx
-
     api_calls: list[tuple[str, dict]] = []
-    orig_post = httpx.Client.post
 
-    def _fake_post(self_cli, url, *args, **kwargs):
-        url_str = str(url)
-        if "open.feishu.cn" not in url_str:
-            return orig_post(self_cli, url, *args, **kwargs)
-        api_calls.append((url_str, kwargs.get("json") or {}))
-        resp = MagicMock()
-        resp.raise_for_status.return_value = None
-        if "tenant_access_token" in url_str:
-            resp.json.return_value = {"code": 0, "tenant_access_token": "t-mock-token", "expire": 7200}
-        else:
-            resp.json.return_value = {"code": 0, "msg": "success", "data": {"message_id": "om_reply_1"}}
-        return resp
-
-    with patch("httpx.Client.post", _fake_post):
+    with patch("httpx.Client.post", _make_feishu_mock_post(api_calls)):
         # 1) 群内 @机器人 发「在吗」：自动绑定群 ID 并回复原消息卡片
         r1 = ws_runner.process_feishu_event(
             event_id="evt-ws-001",
@@ -948,7 +956,6 @@ def test_dual_track_ai_chat_and_interactive_card_button_approval(tmp_path: Path)
     """验证企业级双轨路由：自然语言问答走只读 AI 助手；口语修复不越权并弹出交互确认按钮；点击按钮安全执行并原地更新卡片。"""
     import json
     from unittest.mock import MagicMock, patch
-    import httpx
 
     kb_dir = Path(__file__).resolve().parents[2] / "knowledge_base"
     chaos_dir = tmp_path / "chaos_disk"
@@ -976,20 +983,6 @@ def test_dual_track_ai_chat_and_interactive_card_button_approval(tmp_path: Path)
 
     post_calls: list[tuple[str, dict]] = []
     patch_calls: list[tuple[str, dict]] = []
-    orig_post = httpx.Client.post
-
-    def _fake_post(self_cli, url, *args, **kwargs):
-        url_str = str(url)
-        if "open.feishu.cn" not in url_str:
-            return orig_post(self_cli, url, *args, **kwargs)
-        post_calls.append((url_str, kwargs.get("json") or {}))
-        resp = MagicMock()
-        resp.raise_for_status.return_value = None
-        if "tenant_access_token" in url_str:
-            resp.json.return_value = {"code": 0, "tenant_access_token": "t-mock-btn", "expire": 7200}
-        else:
-            resp.json.return_value = {"code": 0, "msg": "success", "data": {"message_id": "om_card_1"}}
-        return resp
 
     def _fake_patch(_self_cli, url, *args, **kwargs):
         patch_calls.append((str(url), kwargs.get("json") or {}))
@@ -998,7 +991,9 @@ def test_dual_track_ai_chat_and_interactive_card_button_approval(tmp_path: Path)
         resp.json.return_value = {"code": 0, "msg": "success"}
         return resp
 
-    with patch("httpx.Client.post", _fake_post), patch("httpx.Client.patch", _fake_patch):
+    with patch("httpx.Client.post", _make_feishu_mock_post(post_calls, "om_card_1")), patch(
+        "httpx.Client.patch", _fake_patch
+    ):
         # 1) 自由自然语言提问「你是谁」走轨道 2 只读 AI 助手，不再返回“未识别指令”
         r_who = ws_runner.process_feishu_event(
             event_id="evt-nl-1",
@@ -1117,8 +1112,7 @@ def test_dual_track_ai_chat_and_interactive_card_button_approval(tmp_path: Path)
 def test_natural_language_toggle_auto_and_prune_interactive_buttons(tmp_path: Path):
     """验证口语说「帮我关闭自愈功能」「帮我清理 7 天前历史记录」均秒级弹出交互确认按钮卡片，点击后安全生效。"""
     import json
-    from unittest.mock import MagicMock, patch
-    import httpx
+    from unittest.mock import patch
 
     kb_dir = Path(__file__).resolve().parents[2] / "knowledge_base"
     cfg = Settings(
@@ -1136,21 +1130,7 @@ def test_natural_language_toggle_auto_and_prune_interactive_buttons(tmp_path: Pa
     app = create_app(cfg, enable_reconciler=False)
     ws_runner = app.state.feishu_ws
 
-    orig_post = httpx.Client.post
-
-    def _fake_post(self_cli, url, *args, **kwargs):
-        url_str = str(url)
-        if "open.feishu.cn" not in url_str:
-            return orig_post(self_cli, url, *args, **kwargs)
-        resp = MagicMock()
-        resp.raise_for_status.return_value = None
-        if "tenant_access_token" in url_str:
-            resp.json.return_value = {"code": 0, "tenant_access_token": "t-nl", "expire": 7200}
-        else:
-            resp.json.return_value = {"code": 0, "msg": "success"}
-        return resp
-
-    with patch("httpx.Client.post", _fake_post):
+    with patch("httpx.Client.post", _make_feishu_mock_post()):
         # 1) 口语「帮我关闭自愈功能」：先不直接变更，必须弹出 [确认关闭自动自愈] + [取消] 按钮
         r_off = ws_runner.process_feishu_event(
             event_id="evt-t-1",

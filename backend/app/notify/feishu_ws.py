@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -7,11 +6,8 @@ from typing import Any
 
 from app.config import Settings
 from app.db.database import Database
-from app.notify.chatops import (
-    ChatOpsCommandRouter,
-    ChatOpsNotifier,
-    build_feishu_card,
-)
+from app.notify.chatops import ChatOpsCommandRouter, ChatOpsNotifier
+from app.notify.feishu_cards import build_feishu_card, parse_feishu_text_content
 from app.remediation.executor import ACTION_METADATA
 
 logger = logging.getLogger("opspilot.feishu_ws")
@@ -67,13 +63,7 @@ class FeishuLongConnectionRunner:
             logger.debug("忽略非文本飞书消息 message_type=%s", message_type)
             return None
 
-        text = raw_content or ""
-        try:
-            parsed = json.loads(text)
-            if isinstance(parsed, dict) and "text" in parsed:
-                text = str(parsed["text"])
-        except Exception:
-            pass
+        text = parse_feishu_text_content(raw_content)
 
         newly_bound = False
         if chat_id and not self.cfg.feishu_chat_id:

@@ -222,6 +222,35 @@ class Database:
             )
         return self.get_incident(incident_id)
 
+    def resolve_incident(
+        self,
+        incident_id: str,
+        *,
+        operator: str,
+        comment: str,
+        detail_prefix: str = "人工关闭事件",
+    ) -> tuple[dict[str, Any] | None, float]:
+        """统一关闭故障事件、计算实测 MTTR 并写入审计日志（供 REST API 与 ChatOps 共用）。"""
+        inc = self.get_incident(incident_id)
+        if not inc:
+            return None, 0.0
+        now = time.time()
+        mttr = round(max(1.0, now - inc["created_at"]), 1)
+        updated = self.update_incident(
+            incident_id,
+            status="resolved",
+            resolved_at=now,
+            mttr_seconds=mttr,
+            updated_at=now,
+        )
+        self.add_audit_log(
+            actor=operator,
+            event_type="incident_resolved",
+            incident_id=incident_id,
+            detail=f"{detail_prefix} {incident_id}，MTTR = {mttr}s。备注：{comment}",
+        )
+        return updated, mttr
+
     def list_incidents(
         self,
         limit: int = 50,
