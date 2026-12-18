@@ -690,3 +690,111 @@ def test_sop_knowledge_base_auto_file_watcher(tmp_path: Path):
     assert reloaded is not None
     assert reloaded["count"] == 2
     assert kb.search("Redis 超时")[0]["filename"] == "02_redis.md"
+
+
+def test_auto_remediation_mttr_in_card_and_reconciler_no_race(tmp_path: Path):
+    """回归验证：1) 自动自愈飞书卡片包含真实 MTTR（非 -s）；2) executing/remediating 状态不被巡检器并发抢占；3) 飞书非 0 业务码识别为失败。"""
+    from unittest.mock import MagicMock, patch
+
+    kb_dir = Path(__file__).resolve().parents[2] / "knowledge_base"
+    chaos_dir = tmp_path / "chaos_disk"
+    chaos_dir.mkdir(parents=True, exist_ok=True)
+    log_file = chaos_dir / "mttr_card_test.log"
+    log_file.write_bytes(b"0" * (2 * 1024 * 1024))
+
+    import time
+
+    cfg = Settings(
+        llm_mode="mock",
+        database_path=tmp_path / "test_mttr_card.db",
+        knowledge_base_dir=kb_dir,
+        chaos_disk_dir=chaos_dir,
+        prometheus_url="http://127.0.0.1:19999",
+        demo_service_url="http://127.0.0.1:19998",
+        auto_remediate_l1=True,
+        l1_auto_actions=["clean_temp_logs"],
+        post_check_delay_seconds=0,
+        chatops_provider="feishu",
+        chatops_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/mock-only",
+    )
+    from app.notify.chatops import ChatOpsNotifier
+
+    app = create_app(cfg, enable_reconciler=False)
+    captured_cards: list[tuple[str, str, str]] = []
+    client = TestClient(app)
+
+    def _capture_card(_self, title: str, markdown_body: str, color: str = "blue") -> bool:
+        captured_cards.append((title, markdown_body, color))
+        return True
+
+    with patch.object(ChatOpsNotifier, "_post_card", _capture_card):
+        r = client.post(
+            "/api/v1/alerts/webhook",
+            json={
+                "status": "firing",
+                "alerts": [
+                    {
+                        "status": "firing",
+                        "labels": {
+                            "alertname": "DemoServiceTempDiskHigh",
+                            "service": "demo-service",
+                            "category": "disk",
+                        },
+                        "fingerprint": "fp-mttr-card",
+                    }
+                ],
+            },
+        )
+    assert r.status_code == 200
+    assert len(captured_cards) == 1
+    title, body, color = captured_cards[0]
+    assert color == "green"
+    assert "AI 已自动自愈" in title
+    assert "闭环 MTTR**：`-s`" not in body
+    assert "闭环 MTTR**：`" in body
+
+    # 验证 executing / remediating 状态下 Auto-Verify Reconciler 不会并发抢先核销
+    db = app.state.db
+    remediator = app.state.remediator
+    now_ts = time.time()
+    inc = db.create_incident(
+        {
+            "id": "INC-RACE-1",
+            "service": "demo-service",
+            "container": "opspilot-demo-service",
+            "title": "竞态测试",
+            "severity": "warning",
+            "category": "disk",
+            "status": "remediating",
+            "raw_alert_count": 1,
+            "alert_names": ["DemoServiceTempDiskHigh"],
+            "fingerprints": ["fp-race"],
+            "resolved_fingerprints": [],
+            "created_at": now_ts,
+            "updated_at": now_ts,
+        }
+    )
+    db.create_remediation(
+        {
+            "id": "REM-RACE-1",
+            "incident_id": inc["id"],
+            "action": "clean_temp_logs",
+            "target": str(chaos_dir),
+            "risk_level": "L1",
+            "reason": "test",
+            "command_preview": "rm",
+            "status": "pending_approval",
+            "baseline_disk_mb": 110.0,
+            "created_at": now_ts,
+        }
+    )
+    assert remediator.reconcile_pending_proposals() == []
+    assert db.get_remediation("REM-RACE-1")["status"] == "pending_approval"
+
+    # 验证飞书 HTTP 200 但业务错误码非 0 时 _post_card 正确返回 False
+    notifier = ChatOpsNotifier(cfg)
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status.return_value = None
+    mock_resp.json.return_value = {"code": 19024, "msg": "Key Words Not Match"}
+    with patch("httpx.Client.post", return_value=mock_resp):
+        assert notifier._post_card("Test", "Body") is False

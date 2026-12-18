@@ -67,7 +67,8 @@ def build_router(
             )
             updated_inc = db.get_incident(incident_id) or inc
             proposal = remediator.create_proposal_from_diagnosis(updated_inc, report)
-            notifier.send_incident_report(updated_inc, report, proposal)
+            latest_inc = db.get_incident(incident_id) or updated_inc
+            notifier.send_incident_report(latest_inc, report, proposal)
         except Exception as exc:
             logger.exception("事件 %s 诊断流程异常: %s", incident_id, exc)
             db.update_incident(incident_id, status="open")

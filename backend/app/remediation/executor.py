@@ -238,6 +238,7 @@ class RemediationEngine:
                 approved_by=operator,
                 execution_output=guard_err,
             )
+            self.db.update_incident(inc_id, status="awaiting_approval")
             self.db.add_audit_log(
                 actor="system",
                 event_type="remediation_blocked",
@@ -249,6 +250,8 @@ class RemediationEngine:
             ).inc()
             return updated  # type: ignore[return-value]
 
+        # 先将提案置为 executing 锁定状态，避免 5 秒后台巡检器在复检等待期间并发抢先核销
+        self.db.update_remediation(proposal_id, status="executing", approved_by=operator)
         self.db.update_incident(inc_id, status="remediating")
         self.db.add_audit_log(
             actor=operator,
@@ -546,7 +549,7 @@ class RemediationEngine:
                 action = proposal["action"]
                 target = proposal["target"]
                 inc = self.db.get_incident(proposal["incident_id"])
-                if not inc or inc["status"] == "resolved":
+                if not inc or inc["status"] in ("resolved", "remediating"):
                     continue
 
                 if action == "clean_temp_logs":

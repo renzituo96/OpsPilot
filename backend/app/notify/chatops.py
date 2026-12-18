@@ -108,6 +108,21 @@ class ChatOpsNotifier:
             with httpx.Client(timeout=6.0) as client:
                 resp = client.post(url, json=payload)
                 resp.raise_for_status()
+                # 飞书 / 钉钉 / 企业微信在触发关键词、加签或限流拦截时仍可能返回 HTTP 200，需校验业务错误码
+                try:
+                    data = resp.json()
+                except Exception:
+                    data = {}
+                if isinstance(data, dict):
+                    err_code = data.get("code", data.get("errcode", data.get("StatusCode", 0)))
+                    if err_code not in (0, None, "0"):
+                        logger.warning(
+                            "ChatOps (%s) 接口返回业务拒绝 (code=%s): %s",
+                            provider,
+                            err_code,
+                            data,
+                        )
+                        return False
             logger.info("已通过 %s 推送通知：%s", provider, title)
             return True
         except Exception as exc:

@@ -107,6 +107,7 @@ class DiagnosticAgent:
             api_key=self.cfg.llm_api_key,
             base_url=self.cfg.llm_base_url,
             timeout=self.cfg.llm_timeout_seconds,
+            max_retries=0,
         )
 
         alert_briefs = [
