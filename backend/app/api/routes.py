@@ -117,7 +117,9 @@ def build_router(
         stats["auto_remediate_l1"] = cfg.auto_remediate_l1
         stats["l1_auto_actions"] = cfg.l1_auto_actions
         stats["kb_doc_count"] = len(kb.list_documents())
-        stats["chatops_provider"] = cfg.chatops_provider
+        stats["chatops_provider"] = "feishu_app" if cfg.feishu_app_enabled else cfg.chatops_provider
+        stats["feishu_ws_enabled"] = cfg.feishu_app_enabled
+        stats["feishu_chat_id"] = cfg.feishu_chat_id or db.get_state("feishu_default_chat_id") or ""
         return stats
 
     @router.get("/incidents")
@@ -369,7 +371,11 @@ def build_router(
             ((event.get("sender") or {}).get("sender_id") or {}).get("open_id") or "feishu-sre"
         )
         res = chatops_router.handle_message(
-            raw_text=text, operator=f"feishu:{sender_id}", push_reply=True
+            raw_text=text,
+            operator=f"feishu:{sender_id}",
+            push_reply=True,
+            chat_id=msg.get("chat_id"),
+            chat_type=msg.get("chat_type"),
         )
         return {"code": 0, "msg": "ok", **res}
 

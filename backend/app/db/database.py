@@ -85,6 +85,12 @@ class Database:
                     created_at REAL NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS app_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_incidents_service_status
                     ON incidents(service, status, updated_at);
                 CREATE INDEX IF NOT EXISTS idx_raw_alerts_incident
@@ -544,3 +550,21 @@ class Database:
             "avg_mttr_seconds": round(avg_mttr, 1) if avg_mttr is not None else None,
             "avg_diagnosis_ms": avg_diag_ms,
         }
+
+    # --- 持久化轻量运行时状态（如飞书默认推送群 chat_id，不受历史日志清理影响） ---
+
+    def get_state(self, key: str) -> str | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value FROM app_state WHERE key = ?", (key,)).fetchone()
+        return str(row[0]) if row else None
+
+    def set_state(self, key: str, value: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_state (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, value, time.time()),
+            )

@@ -798,3 +798,147 @@ def test_auto_remediation_mttr_in_card_and_reconciler_no_race(tmp_path: Path):
     mock_resp.json.return_value = {"code": 19024, "msg": "Key Words Not Match"}
     with patch("httpx.Client.post", return_value=mock_resp):
         assert notifier._post_card("Test", "Body") is False
+
+
+def test_feishu_app_long_connection_auto_bind_and_unified_card(tmp_path: Path):
+    """验证飞书企业自建应用长连接：自动绑定群聊、原消息回复卡片、防重放与单机器人统一主动推告警。"""
+    import json
+    from unittest.mock import MagicMock, patch
+
+    kb_dir = Path(__file__).resolve().parents[2] / "knowledge_base"
+    chaos_dir = tmp_path / "chaos_disk"
+    chaos_dir.mkdir(parents=True, exist_ok=True)
+    log_file = chaos_dir / "feishu_ws_test.log"
+    log_file.write_bytes(b"0" * (2 * 1024 * 1024))
+
+    cfg = Settings(
+        llm_mode="mock",
+        database_path=tmp_path / "test_feishu_ws.db",
+        knowledge_base_dir=kb_dir,
+        chaos_disk_dir=chaos_dir,
+        prometheus_url="http://127.0.0.1:19999",
+        demo_service_url="http://127.0.0.1:19998",
+        auto_remediate_l1=True,
+        l1_auto_actions=["clean_temp_logs"],
+        post_check_delay_seconds=0,
+        chatops_provider="none",
+        chatops_webhook_url="",
+        feishu_app_id="cli_mock_app",
+        feishu_app_secret="sec_mock_secret",
+    )
+    app = create_app(cfg, enable_reconciler=False)
+    client = TestClient(app)
+    ws_runner = app.state.feishu_ws
+
+    import httpx
+
+    api_calls: list[tuple[str, dict]] = []
+    orig_post = httpx.Client.post
+
+    def _fake_post(self_cli, url, *args, **kwargs):
+        url_str = str(url)
+        if "open.feishu.cn" not in url_str:
+            return orig_post(self_cli, url, *args, **kwargs)
+        api_calls.append((url_str, kwargs.get("json") or {}))
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        if "tenant_access_token" in url_str:
+            resp.json.return_value = {"code": 0, "tenant_access_token": "t-mock-token", "expire": 7200}
+        else:
+            resp.json.return_value = {"code": 0, "msg": "success", "data": {"message_id": "om_reply_1"}}
+        return resp
+
+    with patch("httpx.Client.post", _fake_post):
+        # 1) 群内 @机器人 发「在吗」：自动绑定群 ID 并回复原消息卡片
+        r1 = ws_runner.process_feishu_event(
+            event_id="evt-ws-001",
+            message_id="om_in_001",
+            chat_id="oc_ops_group_001",
+            chat_type="group",
+            sender_open_id="ou_user_1",
+            sender_type="user",
+            message_type="text",
+            raw_content=json.dumps({"text": "@_user_1 在吗"}),
+        )
+        assert r1 is not None and r1["ok"] is True
+        assert app.state.db.get_state("feishu_default_chat_id") == "oc_ops_group_001"
+        assert any("/im/v1/messages/om_in_001/reply" in u for u, _ in api_calls)
+
+        # 2) 重复 event_id 幂等忽略；机器人自身消息及图片消息自动忽略
+        dup = ws_runner.process_feishu_event(
+            event_id="evt-ws-001",
+            message_id="om_in_001",
+            chat_id="oc_ops_group_001",
+            chat_type="group",
+            sender_open_id="ou_user_1",
+            sender_type="user",
+            message_type="text",
+            raw_content=json.dumps({"text": "@_user_1 在吗"}),
+        )
+        assert dup == {"status": "duplicate_ignored", "event_id": "evt-ws-001"}
+        assert (
+            ws_runner.process_feishu_event(
+                event_id="evt-ws-bot",
+                message_id="om_bot",
+                chat_id="oc_ops_group_001",
+                chat_type="group",
+                sender_open_id="ou_bot",
+                sender_type="app",
+                message_type="text",
+                raw_content=json.dumps({"text": "状态"}),
+            )
+            is None
+        )
+        assert (
+            ws_runner.process_feishu_event(
+                event_id="evt-ws-img",
+                message_id="om_img",
+                chat_id="oc_ops_group_001",
+                chat_type="group",
+                sender_open_id="ou_user_1",
+                sender_type="user",
+                message_type="image",
+                raw_content="{}",
+            )
+            is None
+        )
+
+        # 3) 在新群发「绑定本群」切换默认推送群
+        r_bind = ws_runner.process_feishu_event(
+            event_id="evt-ws-002",
+            message_id="om_in_002",
+            chat_id="oc_ops_group_002",
+            chat_type="group",
+            sender_open_id="ou_user_1",
+            sender_type="user",
+            message_type="text",
+            raw_content=json.dumps({"text": "@_user_1 绑定本群"}),
+        )
+        assert r_bind is not None and r_bind["ok"] is True
+        assert app.state.db.get_state("feishu_default_chat_id") == "oc_ops_group_002"
+
+        # 4) 触发主动告警：即使 CHATOPS_WEBHOOK_URL 为空，也由同一个飞书应用机器人推送自愈卡片到 oc_ops_group_002
+        api_calls.clear()
+        r_alert = client.post(
+            "/api/v1/alerts/webhook",
+            json={
+                "status": "firing",
+                "alerts": [
+                    {
+                        "status": "firing",
+                        "labels": {
+                            "alertname": "DemoServiceTempDiskHigh",
+                            "service": "demo-service",
+                            "category": "disk",
+                        },
+                        "fingerprint": "fp-feishu-ws-auto",
+                    }
+                ],
+            },
+        )
+        assert r_alert.status_code == 200
+        sent = [(u, body) for u, body in api_calls if u.endswith("/im/v1/messages")]
+        assert len(sent) == 1
+        assert sent[0][1]["receive_id"] == "oc_ops_group_002"
+        assert sent[0][1]["msg_type"] == "interactive"
+        assert "AI 已自动自愈" in sent[0][1]["content"]

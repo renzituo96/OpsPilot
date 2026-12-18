@@ -2,6 +2,7 @@ import base64
 import datetime
 import hashlib
 import hmac
+import json
 import logging
 import re
 import threading
@@ -17,6 +18,121 @@ from app.models import DiagnosisReport
 from app.remediation.executor import ACTION_METADATA, RemediationEngine
 
 logger = logging.getLogger("opspilot.notify")
+
+FEISHU_API_BASE = "https://open.feishu.cn/open-apis"
+
+
+def build_feishu_card(title: str, markdown_body: str, color: str = "blue") -> dict[str, Any]:
+    """构造飞书交互式彩色卡片结构（群 Webhook 与企业自建应用 Open API 共用）。"""
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": title},
+            "template": color,
+        },
+        "elements": [
+            {"tag": "markdown", "content": markdown_body},
+        ],
+    }
+
+
+class FeishuAppClient:
+    """飞书企业自建应用轻量化 Open API 客户端（统一负责发告警卡片、原消息回复与自动发现群聊）。"""
+
+    def __init__(self, app_id: str, app_secret: str):
+        self.app_id = app_id
+        self.app_secret = app_secret
+        self._token_lock = threading.Lock()
+        self._token: str = ""
+        self._token_expire_at: float = 0.0
+
+    def get_tenant_access_token(self) -> str:
+        now = time.time()
+        with self._token_lock:
+            if self._token and now < self._token_expire_at - 300:
+                return self._token
+            with httpx.Client(timeout=8.0) as client:
+                resp = client.post(
+                    f"{FEISHU_API_BASE}/auth/v3/tenant_access_token/internal",
+                    json={"app_id": self.app_id, "app_secret": self.app_secret},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            if data.get("code") not in (0, None):
+                raise RuntimeError(f"获取飞书 tenant_access_token 失败: {data}")
+            self._token = str(data["tenant_access_token"])
+            expire = int(data.get("expire") or 7200)
+            self._token_expire_at = now + expire
+            return self._token
+
+    def discover_first_chat_id(self) -> str | None:
+        """查询机器人所在群列表，自动发现第一个群聊 chat_id（需应用具备群列表读取权限时生效）。"""
+        try:
+            token = self.get_tenant_access_token()
+            with httpx.Client(timeout=8.0) as client:
+                resp = client.get(
+                    f"{FEISHU_API_BASE}/im/v1/chats",
+                    params={"page_size": 20},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            if data.get("code") == 0:
+                items = (data.get("data") or {}).get("items") or []
+                if items and items[0].get("chat_id"):
+                    return str(items[0]["chat_id"])
+        except Exception as exc:
+            logger.debug("自动查询飞书群列表未命中（可直接在群内 @机器人 发任意消息自动绑定）: %s", exc)
+        return None
+
+    def send_card_to_chat(self, chat_id: str, title: str, markdown_body: str, color: str = "blue") -> bool:
+        card_json = json.dumps(build_feishu_card(title, markdown_body, color), ensure_ascii=False)
+        try:
+            token = self.get_tenant_access_token()
+            with httpx.Client(timeout=8.0) as client:
+                resp = client.post(
+                    f"{FEISHU_API_BASE}/im/v1/messages",
+                    params={"receive_id_type": "chat_id"},
+                    headers={"Authorization": f"Bearer {token}"},
+                    json={
+                        "receive_id": chat_id,
+                        "msg_type": "interactive",
+                        "content": card_json,
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            if data.get("code") not in (0, None):
+                logger.warning("飞书应用发卡到群 %s 被拒: %s", chat_id, data)
+                return False
+            logger.info("已通过飞书应用机器人推送卡片到会话 %s：%s", chat_id, title)
+            return True
+        except Exception as exc:
+            logger.warning("飞书应用发卡到群 %s 异常: %s", chat_id, exc)
+            return False
+
+    def reply_card_to_message(
+        self, message_id: str, title: str, markdown_body: str, color: str = "blue"
+    ) -> bool:
+        card_json = json.dumps(build_feishu_card(title, markdown_body, color), ensure_ascii=False)
+        try:
+            token = self.get_tenant_access_token()
+            with httpx.Client(timeout=8.0) as client:
+                resp = client.post(
+                    f"{FEISHU_API_BASE}/im/v1/messages/{message_id}/reply",
+                    headers={"Authorization": f"Bearer {token}"},
+                    json={"msg_type": "interactive", "content": card_json},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            if data.get("code") not in (0, None):
+                logger.warning("飞书应用回复消息 %s 被拒: %s", message_id, data)
+                return False
+            logger.info("已通过飞书应用机器人回复消息 %s：%s", message_id, title)
+            return True
+        except Exception as exc:
+            logger.warning("飞书应用回复消息 %s 异常: %s", message_id, exc)
+            return False
 
 
 def native_command_for(action: str, target: str, host_project_dir: str = "/opt/opspilot") -> str:
@@ -60,14 +176,65 @@ def verify_dingtalk_signature(timestamp: str | None, sign: str | None, secret: s
 
 class ChatOpsNotifier:
     """
-    全平台出站通知器：支持飞书交互式彩色卡片、钉钉 Markdown、企业微信 Markdown。
+    全平台出站通知器：支持飞书应用机器人（推荐 · 长连接统一发卡）、飞书/钉钉/企微 Webhook。
     覆盖：1) 故障 AI 诊断与建议方案推送  2) 恢复闭环与 MTTR 回执  3) 群聊指令执行回执
     """
 
-    def __init__(self, cfg: Settings):
+    def __init__(self, cfg: Settings, db: Database | None = None):
         self.cfg = cfg
+        self.db = db
+        self.feishu_app: FeishuAppClient | None = (
+            FeishuAppClient(cfg.feishu_app_id, cfg.feishu_app_secret)
+            if cfg.feishu_app_enabled
+            else None
+        )
+
+    def resolve_feishu_chat_id(self) -> str | None:
+        """按优先级解析飞书主动推卡目标会话：.env 显式指定 > SQLite 已绑定群 > API 自动发现。"""
+        if self.cfg.feishu_chat_id:
+            return self.cfg.feishu_chat_id
+        if self.db is not None:
+            saved = self.db.get_state("feishu_default_chat_id")
+            if saved:
+                return saved
+        if self.feishu_app is not None:
+            discovered = self.feishu_app.discover_first_chat_id()
+            if discovered:
+                if self.db is not None:
+                    self.db.set_state("feishu_default_chat_id", discovered)
+                    self.db.set_state("feishu_default_chat_type", "group")
+                return discovered
+        return None
+
+    def reply_feishu_card(
+        self,
+        title: str,
+        markdown_body: str,
+        ok: bool = True,
+        message_id: str | None = None,
+        chat_id: str | None = None,
+    ) -> bool:
+        """飞书长连接收到用户消息后，优先直接回复原消息卡片，失败时回退至同会话发卡或 Webhook。"""
+        color = "green" if ok else "orange"
+        if self.feishu_app is not None:
+            if message_id and self.feishu_app.reply_card_to_message(message_id, title, markdown_body, color):
+                return True
+            if chat_id and self.feishu_app.send_card_to_chat(chat_id, title, markdown_body, color):
+                return True
+        return self._post_card(title, markdown_body, color=color)
 
     def _post_card(self, title: str, markdown_body: str, color: str = "blue") -> bool:
+        # 优先使用统一的飞书企业自建应用机器人发卡（单机器人兼顾收指令与主动推告警）
+        if self.feishu_app is not None:
+            chat_id = self.resolve_feishu_chat_id()
+            if chat_id:
+                if self.feishu_app.send_card_to_chat(chat_id, title, markdown_body, color):
+                    return True
+            else:
+                logger.warning(
+                    "飞书应用机器人已启用但尚未绑定默认群，请在飞书群内 @机器人 发送任意消息或「绑定本群」以自动绑定。"
+                )
+
         provider = self.cfg.chatops_provider
         url = self.cfg.chatops_webhook_url
         if provider == "none" or not url:
@@ -77,16 +244,7 @@ class ChatOpsNotifier:
         if provider == "feishu":
             payload = {
                 "msg_type": "interactive",
-                "card": {
-                    "config": {"wide_screen_mode": True},
-                    "header": {
-                        "title": {"tag": "plain_text", "content": title},
-                        "template": color,
-                    },
-                    "elements": [
-                        {"tag": "markdown", "content": markdown_body},
-                    ],
-                },
+                "card": build_feishu_card(title, markdown_body, color),
             }
         elif provider == "dingtalk":
             payload = {
@@ -264,6 +422,8 @@ class ChatOpsCommandRouter:
         raw_text: str,
         operator: str = "chatops-sre",
         push_reply: bool = False,
+        chat_id: str | None = None,
+        chat_type: str | None = None,
     ) -> dict[str, Any]:
         text = self._clean_text(raw_text)
         if not text:
@@ -272,6 +432,40 @@ class ChatOpsCommandRouter:
         parts = text.split()
         cmd = parts[0].lower()
         rest = parts[1:]
+
+        if cmd in ("在吗", "你好", "hi", "hello", "ping", "在么"):
+            bound = self.notifier.resolve_feishu_chat_id() if self.cfg.feishu_app_enabled else None
+            bind_line = f"\n- **告警推送群**：`{bound}`（已绑定）" if bound else ""
+            intro = (
+                f"✅ **OpsPilot 智能运维助手在线！**\n"
+                f"- **AI 引擎**：`{self.cfg.effective_llm_mode}` ({self.cfg.llm_model}) ｜ **自动自愈**：`{'已开启' if self.cfg.auto_remediate_l1 else '已关闭'}`"
+                f"{bind_line}\n\n"
+                f"{self._help_text()}"
+            )
+            return self._finish("OpsPilot 运维助手在线", intro, ok=True, push_reply=push_reply)
+
+        if cmd in ("绑定本群", "绑定群", "绑定", "bind"):
+            if not chat_id:
+                return self._finish(
+                    "无法识别会话 ID",
+                    "请在飞书群里直接 `@机器人 绑定本群`，或在 `.env` 中设置 `FEISHU_CHAT_ID`。",
+                    ok=False,
+                    push_reply=push_reply,
+                )
+            self.db.set_state("feishu_default_chat_id", chat_id)
+            self.db.set_state("feishu_default_chat_type", chat_type or "group")
+            self.db.add_audit_log(
+                actor=operator,
+                event_type="chatops_chat_bound",
+                detail=f"绑定飞书默认告警推送会话：{chat_id}（type={chat_type or 'group'}）",
+            )
+            return self._finish(
+                "✅ 已绑定当前会话为告警推送目标",
+                f"已将当前会话（`{chat_id}`）持久化为 OpsPilot 默认推送目标，后续所有 AI 诊断、自动自愈与恢复闭环卡片都将自动发送到这里。",
+                ok=True,
+                push_reply=push_reply,
+                extra={"chat_id": chat_id},
+            )
 
         if cmd in ("帮助", "help", "?", "指令"):
             return self._finish("OpsPilot 群聊指令帮助", self._help_text(), ok=True, push_reply=push_reply)
@@ -351,7 +545,8 @@ class ChatOpsCommandRouter:
             "- **`活跃`** / **`状态`**：查看当前活跃故障或降噪率/MTTR 运行总览\n"
             "- **`详情 <事件ID>`** / **`审计 [事件ID]`**：查看 AI 证据链或专属审计日志\n"
             "- **`开启自愈`** / **`关闭自愈`**：动态开关白名单 AI 自动自愈\n"
-            "- **`清理历史 <天数>`**：安全清理超期已闭环记录并回收空间（如 `清理历史 7` 或 `清理历史 0`）"
+            "- **`清理历史 <天数>`**：安全清理超期已闭环记录并回收空间（如 `清理历史 7` 或 `清理历史 0`）\n"
+            "- **`绑定本群`**：将当前飞书群设为默认告警与 AI 诊断推送目标"
         )
 
     def _cmd_stats(self, push_reply: bool) -> dict[str, Any]:

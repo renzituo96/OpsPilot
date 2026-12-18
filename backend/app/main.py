@@ -16,6 +16,7 @@ from app.core.deduplicator import AlertDeduplicator
 from app.core.metrics import sync_metrics_from_store
 from app.db.database import Database
 from app.notify.chatops import ChatOpsCommandRouter, ChatOpsNotifier
+from app.notify.feishu_ws import FeishuLongConnectionRunner
 from app.remediation.executor import RemediationEngine
 
 logging.basicConfig(
@@ -34,9 +35,12 @@ def create_app(cfg: Settings | None = None, enable_reconciler: bool = True) -> F
     toolset = InvestigationToolset(cfg=active_cfg, kb=kb)
     agent = DiagnosticAgent(cfg=active_cfg, toolset=toolset)
     remediator = RemediationEngine(db=db, cfg=active_cfg)
-    notifier = ChatOpsNotifier(cfg=active_cfg)
+    notifier = ChatOpsNotifier(cfg=active_cfg, db=db)
     chatops_router = ChatOpsCommandRouter(
         cfg=active_cfg, db=db, remediator=remediator, notifier=notifier
+    )
+    feishu_ws = FeishuLongConnectionRunner(
+        cfg=active_cfg, db=db, notifier=notifier, chatops_router=chatops_router
     )
 
     stop_event = threading.Event()
@@ -94,8 +98,11 @@ def create_app(cfg: Settings | None = None, enable_reconciler: bool = True) -> F
         if enable_reconciler:
             worker = threading.Thread(target=_reconciler_loop, name="opspilot-reconciler", daemon=True)
             worker.start()
+            if active_cfg.feishu_app_enabled:
+                feishu_ws.start()
         yield
         stop_event.set()
+        feishu_ws.stop()
 
     application = FastAPI(
         title="OpsPilot AIOps API",
@@ -149,6 +156,11 @@ def create_app(cfg: Settings | None = None, enable_reconciler: bool = True) -> F
             "llm_mode": active_cfg.effective_llm_mode,
             "llm_model": active_cfg.llm_model if active_cfg.effective_llm_mode == "llm" else "opspilot-deterministic-v1",
             "kb_docs": len(kb.list_documents()),
+            "feishu_ws_enabled": active_cfg.feishu_app_enabled,
+            "feishu_ws_started": feishu_ws.started,
+            "feishu_chat_bound": bool(
+                active_cfg.feishu_chat_id or db.get_state("feishu_default_chat_id")
+            ),
         }
 
     @application.get("/metrics")
@@ -161,12 +173,15 @@ def create_app(cfg: Settings | None = None, enable_reconciler: bool = True) -> F
     application.state.kb = kb
     application.state.cfg = active_cfg
     application.state.remediator = remediator
+    application.state.notifier = notifier
+    application.state.feishu_ws = feishu_ws
 
     logger.info(
-        "OpsPilot initialized (llm_mode=%s, kb_docs=%d, auto_l1=%s)",
+        "OpsPilot initialized (llm_mode=%s, kb_docs=%d, auto_l1=%s, feishu_ws=%s)",
         active_cfg.effective_llm_mode,
         len(kb.list_documents()),
         active_cfg.auto_remediate_l1,
+        active_cfg.feishu_app_enabled,
     )
     return application
 

@@ -83,6 +83,16 @@ class Settings:
     chatops_sign_secret: str = field(
         default_factory=lambda: os.getenv("CHATOPS_SIGN_SECRET", "").strip()
     )
+    # 飞书自建应用机器人长连接（WebSocket，无需公网域名与回调地址，统一收指令+主动发卡片）
+    feishu_app_id: str = field(
+        default_factory=lambda: os.getenv("FEISHU_APP_ID", "").strip()
+    )
+    feishu_app_secret: str = field(
+        default_factory=lambda: os.getenv("FEISHU_APP_SECRET", "").strip()
+    )
+    feishu_chat_id: str = field(
+        default_factory=lambda: os.getenv("FEISHU_CHAT_ID", "").strip()
+    )
     host_project_dir: str = field(
         default_factory=lambda: os.getenv("HOST_PROJECT_DIR", "/opt/opspilot").rstrip("/")
     )
@@ -115,6 +125,12 @@ class Settings:
         if self.llm_mode == "llm" and self.llm_api_key:
             return "llm"
         return "mock"
+
+
+    @property
+    def feishu_app_enabled(self) -> bool:
+        """是否已配置飞书自建应用凭证（启用长连接收指令 + 应用机器人统一发卡片）。"""
+        return bool(self.feishu_app_id and self.feishu_app_secret)
 
 
 settings = Settings()
