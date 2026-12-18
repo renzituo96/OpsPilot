@@ -723,7 +723,7 @@ def test_auto_remediation_mttr_in_card_and_reconciler_no_race(tmp_path: Path):
     captured_cards: list[tuple[str, str, str]] = []
     client = TestClient(app)
 
-    def _capture_card(_self, title: str, markdown_body: str, color: str = "blue") -> bool:
+    def _capture_card(_self, title: str, markdown_body: str, color: str = "blue", **_kw) -> bool:
         captured_cards.append((title, markdown_body, color))
         return True
 
@@ -942,3 +942,173 @@ def test_feishu_app_long_connection_auto_bind_and_unified_card(tmp_path: Path):
         assert sent[0][1]["receive_id"] == "oc_ops_group_002"
         assert sent[0][1]["msg_type"] == "interactive"
         assert "AI 已自动自愈" in sent[0][1]["content"]
+
+
+def test_dual_track_ai_chat_and_interactive_card_button_approval(tmp_path: Path):
+    """验证企业级双轨路由：自然语言问答走只读 AI 助手；口语修复不越权并弹出交互确认按钮；点击按钮安全执行并原地更新卡片。"""
+    import json
+    from unittest.mock import MagicMock, patch
+    import httpx
+
+    kb_dir = Path(__file__).resolve().parents[2] / "knowledge_base"
+    chaos_dir = tmp_path / "chaos_disk"
+    chaos_dir.mkdir(parents=True, exist_ok=True)
+    log_file = chaos_dir / "card_btn_test.log"
+    log_file.write_bytes(b"0" * (2 * 1024 * 1024))
+
+    cfg = Settings(
+        llm_mode="mock",
+        database_path=tmp_path / "test_dual_track.db",
+        knowledge_base_dir=kb_dir,
+        chaos_disk_dir=chaos_dir,
+        prometheus_url="http://127.0.0.1:19999",
+        demo_service_url="http://127.0.0.1:19998",
+        auto_remediate_l1=False,
+        post_check_delay_seconds=0,
+        chatops_provider="none",
+        feishu_app_id="cli_mock_app",
+        feishu_app_secret="sec_mock_secret",
+        feishu_chat_id="oc_ops_group_btn",
+    )
+    app = create_app(cfg, enable_reconciler=False)
+    client = TestClient(app)
+    ws_runner = app.state.feishu_ws
+
+    post_calls: list[tuple[str, dict]] = []
+    patch_calls: list[tuple[str, dict]] = []
+    orig_post = httpx.Client.post
+
+    def _fake_post(self_cli, url, *args, **kwargs):
+        url_str = str(url)
+        if "open.feishu.cn" not in url_str:
+            return orig_post(self_cli, url, *args, **kwargs)
+        post_calls.append((url_str, kwargs.get("json") or {}))
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        if "tenant_access_token" in url_str:
+            resp.json.return_value = {"code": 0, "tenant_access_token": "t-mock-btn", "expire": 7200}
+        else:
+            resp.json.return_value = {"code": 0, "msg": "success", "data": {"message_id": "om_card_1"}}
+        return resp
+
+    def _fake_patch(_self_cli, url, *args, **kwargs):
+        patch_calls.append((str(url), kwargs.get("json") or {}))
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {"code": 0, "msg": "success"}
+        return resp
+
+    with patch("httpx.Client.post", _fake_post), patch("httpx.Client.patch", _fake_patch):
+        # 1) 自由自然语言提问「你是谁」走轨道 2 只读 AI 助手，不再返回“未识别指令”
+        r_who = ws_runner.process_feishu_event(
+            event_id="evt-nl-1",
+            message_id="om_nl_1",
+            chat_id="oc_ops_group_btn",
+            chat_type="group",
+            sender_open_id="ou_sre",
+            sender_type="user",
+            message_type="text",
+            raw_content=json.dumps({"text": "@_user_1 你是谁"}),
+        )
+        assert r_who is not None and r_who["ok"] is True
+        assert r_who.get("ai_chat") is True
+        assert "OpsPilot" in r_who["reply"]
+        assert "未识别" not in r_who["reply"]
+
+        # 2) 制造待处置故障，然后口语说「帮我把刚才那个故障修了吧」：绝不越权执行，必须返回带二次确认弹窗的按钮卡片
+        r_alert = client.post(
+            "/api/v1/alerts/webhook",
+            json={
+                "status": "firing",
+                "alerts": [
+                    {
+                        "status": "firing",
+                        "labels": {
+                            "alertname": "DemoServiceTempDiskHigh",
+                            "service": "demo-service",
+                            "category": "disk",
+                        },
+                        "fingerprint": "fp-btn-disk",
+                    }
+                ],
+            },
+        )
+        inc_id = r_alert.json()["created_incidents"][0]
+        rem_id = client.get(f"/api/v1/incidents/{inc_id}").json()["remediations"][0]["id"]
+
+        r_ask_fix = ws_runner.process_feishu_event(
+            event_id="evt-nl-2",
+            message_id="om_nl_2",
+            chat_id="oc_ops_group_btn",
+            chat_type="group",
+            sender_open_id="ou_sre",
+            sender_type="user",
+            message_type="text",
+            raw_content=json.dumps({"text": "@_user_1 帮我把刚才那个故障修了吧"}),
+        )
+        assert r_ask_fix is not None and r_ask_fix["ok"] is True
+        assert log_file.exists()  # 安全红线：自由口语绝不越权执行
+        buttons = r_ask_fix.get("action_buttons") or []
+        assert len(buttons) == 2
+        assert buttons[0]["value"]["op"] == "approve"
+        assert buttons[0]["value"]["rem_id"] == rem_id
+        assert "confirm" in buttons[0]  # 二次确认防误触弹窗
+
+        # 3) 模拟运维人员点击卡片「✅ 确认执行修复」按钮：安全执行、删除日志、事件闭环、原地 PATCH 更新卡片
+        act_res = ws_runner.process_card_action(
+            event_id="evt-btn-approve-1",
+            action_value={"op": "approve", "rem_id": rem_id, "inc_id": inc_id},
+            operator_open_id="ou_sre",
+            open_message_id="om_card_1",
+            open_chat_id="oc_ops_group_btn",
+            run_async=False,
+        )
+        assert act_res["toast_type"] == "info"
+        assert act_res["card"] is not None
+        assert not log_file.exists()
+        assert app.state.db.get_remediation(rem_id)["status"] == "succeeded"
+        assert app.state.db.get_incident(inc_id)["status"] == "resolved"
+        assert any("/im/v1/messages/om_card_1" in u for u, _ in patch_calls)
+
+        # 4) 模拟在已处理的卡片上再次点击按钮：幂等提示不报错
+        dup_click = ws_runner.process_card_action(
+            event_id="evt-btn-approve-2",
+            action_value={"op": "approve", "rem_id": rem_id, "inc_id": inc_id},
+            operator_open_id="ou_sre",
+            open_message_id="om_card_1",
+            open_chat_id="oc_ops_group_btn",
+            run_async=False,
+        )
+        assert dup_click["toast_type"] == "info"
+        assert "succeeded" in dup_click["toast_content"]
+
+        # 5) 模拟点击「❌ 驳回提案」按钮
+        r_alert2 = client.post(
+            "/api/v1/alerts/webhook",
+            json={
+                "status": "firing",
+                "alerts": [
+                    {
+                        "status": "firing",
+                        "labels": {
+                            "alertname": "DemoServiceDown",
+                            "service": "demo-service",
+                            "category": "availability",
+                        },
+                        "fingerprint": "fp-btn-reject",
+                    }
+                ],
+            },
+        )
+        inc2 = r_alert2.json()["created_incidents"][0]
+        rem2 = client.get(f"/api/v1/incidents/{inc2}").json()["remediations"][0]["id"]
+        rej_res = ws_runner.process_card_action(
+            event_id="evt-btn-reject-1",
+            action_value={"op": "reject", "rem_id": rem2, "inc_id": inc2},
+            operator_open_id="ou_sre",
+            open_message_id="om_card_2",
+            open_chat_id="oc_ops_group_btn",
+            run_async=False,
+        )
+        assert rej_res["toast_type"] == "success"
+        assert app.state.db.get_remediation(rem2)["status"] == "rejected"

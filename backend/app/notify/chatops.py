@@ -8,7 +8,7 @@ import re
 import threading
 import time
 from collections import deque
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -17,27 +17,158 @@ from app.db.database import Database
 from app.models import DiagnosisReport
 from app.remediation.executor import ACTION_METADATA, RemediationEngine
 
+if TYPE_CHECKING:
+    from app.agent.orchestrator import DiagnosticAgent
+
 logger = logging.getLogger("opspilot.notify")
 
 FEISHU_API_BASE = "https://open.feishu.cn/open-apis"
 
+REPAIR_INTENT_KEYWORDS = (
+    "修",
+    "重启",
+    "清理",
+    "执行",
+    "批准",
+    "同意",
+    "处理",
+    "恢复",
+    "拉起",
+    "驳回",
+    "拒绝",
+    "提案",
+    "rem-",
+)
 
-def build_feishu_card(title: str, markdown_body: str, color: str = "blue") -> dict[str, Any]:
-    """构造飞书交互式彩色卡片结构（群 Webhook 与企业自建应用 Open API 共用）。"""
+
+def _clip(text: str | None, limit: int = 90) -> str:
+    """将长句裁剪为简洁易读的一行摘要，避免群卡片文字堆叠。"""
+    clean = " ".join((text or "").split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(10, limit - 1)].rstrip() + "…"
+
+
+def build_proposal_action_buttons(proposal: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """为待处置白名单修复提案生成飞书交互式确认/驳回按钮（内置防误触二次确认弹窗）。"""
+    if not proposal:
+        return []
+    if proposal.get("status") != "pending_approval":
+        return []
+    act = proposal.get("action") or ""
+    if act == "manual_escalation":
+        return []
+
+    rem_id = proposal["id"]
+    inc_id = proposal["incident_id"]
+    target = proposal.get("target") or ""
+    act_label = ACTION_METADATA.get(act, {}).get("label", act)
+
+    return [
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "✅ 确认执行修复"},
+            "type": "primary",
+            "value": {
+                "op": "approve",
+                "rem_id": rem_id,
+                "inc_id": inc_id,
+                "action": act,
+                "target": target,
+            },
+            "confirm": {
+                "title": {"tag": "plain_text", "content": "确认执行安全修复？"},
+                "text": {
+                    "tag": "plain_text",
+                    "content": f"将按白名单执行「{act_label}」（{act} → {target}），执行后自动健康复检并闭环。",
+                },
+            },
+        },
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "❌ 驳回提案"},
+            "type": "danger",
+            "value": {
+                "op": "reject",
+                "rem_id": rem_id,
+                "inc_id": inc_id,
+            },
+            "confirm": {
+                "title": {"tag": "plain_text", "content": "确认驳回修复提案？"},
+                "text": {
+                    "tag": "plain_text",
+                    "content": f"将否决提案 {rem_id} 并记录审计日志，不执行任何生产变更。",
+                },
+            },
+        },
+    ]
+
+
+def build_feishu_card(
+    title: str,
+    markdown_body: str,
+    color: str = "blue",
+    *,
+    fields: list[tuple[str, str]] | None = None,
+    action_buttons: list[dict[str, Any]] | None = None,
+    footer_note: str | None = None,
+) -> dict[str, Any]:
+    """
+    构造整齐简洁的飞书交互式彩色卡片：
+    - 顶部彩色标题栏
+    - 可选双列对齐字段网格（fields）
+    - 精简 Markdown 主体
+    - 可选底部一键审批交互按钮（action_buttons）
+    - 可选灰字辅助注脚（footer_note）
+    """
+    elements: list[dict[str, Any]] = []
+
+    if fields:
+        elements.append(
+            {
+                "tag": "div",
+                "fields": [
+                    {
+                        "is_short": True,
+                        "text": {
+                            "tag": "lark_md",
+                            "content": f"**{k}**\n{v}",
+                        },
+                    }
+                    for k, v in fields
+                ],
+            }
+        )
+        if markdown_body.strip():
+            elements.append({"tag": "hr"})
+
+    if markdown_body.strip():
+        elements.append({"tag": "markdown", "content": markdown_body.strip()})
+
+    if action_buttons:
+        elements.append({"tag": "hr"})
+        elements.append({"tag": "action", "actions": action_buttons})
+
+    if footer_note:
+        elements.append(
+            {
+                "tag": "note",
+                "elements": [{"tag": "plain_text", "content": footer_note}],
+            }
+        )
+
     return {
-        "config": {"wide_screen_mode": True},
+        "config": {"wide_screen_mode": True, "update_multi": True},
         "header": {
             "title": {"tag": "plain_text", "content": title},
             "template": color,
         },
-        "elements": [
-            {"tag": "markdown", "content": markdown_body},
-        ],
+        "elements": elements,
     }
 
 
 class FeishuAppClient:
-    """飞书企业自建应用轻量化 Open API 客户端（统一负责发告警卡片、原消息回复与自动发现群聊）。"""
+    """飞书企业自建应用轻量化 Open API 客户端（统一负责发告警卡片、原消息回复、卡片更新与自动发现群聊）。"""
 
     def __init__(self, app_id: str, app_secret: str):
         self.app_id = app_id
@@ -85,8 +216,28 @@ class FeishuAppClient:
             logger.debug("自动查询飞书群列表未命中（可直接在群内 @机器人 发任意消息自动绑定）: %s", exc)
         return None
 
-    def send_card_to_chat(self, chat_id: str, title: str, markdown_body: str, color: str = "blue") -> bool:
-        card_json = json.dumps(build_feishu_card(title, markdown_body, color), ensure_ascii=False)
+    def send_card_to_chat(
+        self,
+        chat_id: str,
+        title: str,
+        markdown_body: str,
+        color: str = "blue",
+        *,
+        fields: list[tuple[str, str]] | None = None,
+        action_buttons: list[dict[str, Any]] | None = None,
+        footer_note: str | None = None,
+    ) -> bool:
+        card_json = json.dumps(
+            build_feishu_card(
+                title,
+                markdown_body,
+                color,
+                fields=fields,
+                action_buttons=action_buttons,
+                footer_note=footer_note,
+            ),
+            ensure_ascii=False,
+        )
         try:
             token = self.get_tenant_access_token()
             with httpx.Client(timeout=8.0) as client:
@@ -112,9 +263,27 @@ class FeishuAppClient:
             return False
 
     def reply_card_to_message(
-        self, message_id: str, title: str, markdown_body: str, color: str = "blue"
+        self,
+        message_id: str,
+        title: str,
+        markdown_body: str,
+        color: str = "blue",
+        *,
+        fields: list[tuple[str, str]] | None = None,
+        action_buttons: list[dict[str, Any]] | None = None,
+        footer_note: str | None = None,
     ) -> bool:
-        card_json = json.dumps(build_feishu_card(title, markdown_body, color), ensure_ascii=False)
+        card_json = json.dumps(
+            build_feishu_card(
+                title,
+                markdown_body,
+                color,
+                fields=fields,
+                action_buttons=action_buttons,
+                footer_note=footer_note,
+            ),
+            ensure_ascii=False,
+        )
         try:
             token = self.get_tenant_access_token()
             with httpx.Client(timeout=8.0) as client:
@@ -132,6 +301,27 @@ class FeishuAppClient:
             return True
         except Exception as exc:
             logger.warning("飞书应用回复消息 %s 异常: %s", message_id, exc)
+            return False
+
+    def update_card_message(self, message_id: str, card_dict: dict[str, Any]) -> bool:
+        """原地刷新已发送的飞书交互卡片（用于点击审批后回写最终复检结果）。"""
+        card_json = json.dumps(card_dict, ensure_ascii=False)
+        try:
+            token = self.get_tenant_access_token()
+            with httpx.Client(timeout=8.0) as client:
+                resp = client.patch(
+                    f"{FEISHU_API_BASE}/im/v1/messages/{message_id}",
+                    headers={"Authorization": f"Bearer {token}"},
+                    json={"content": card_json},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            if data.get("code") not in (0, None):
+                logger.warning("飞书原地更新卡片 %s 被拒: %s", message_id, data)
+                return False
+            return True
+        except Exception as exc:
+            logger.warning("飞书原地更新卡片 %s 异常: %s", message_id, exc)
             return False
 
 
@@ -176,8 +366,7 @@ def verify_dingtalk_signature(timestamp: str | None, sign: str | None, secret: s
 
 class ChatOpsNotifier:
     """
-    全平台出站通知器：支持飞书应用机器人（推荐 · 长连接统一发卡）、飞书/钉钉/企微 Webhook。
-    覆盖：1) 故障 AI 诊断与建议方案推送  2) 恢复闭环与 MTTR 回执  3) 群聊指令执行回执
+    全平台出站通知器：支持飞书应用机器人（推荐 · 长连接统一发卡与交互按钮）、飞书/钉钉/企微 Webhook。
     """
 
     def __init__(self, cfg: Settings, db: Database | None = None):
@@ -213,22 +402,67 @@ class ChatOpsNotifier:
         ok: bool = True,
         message_id: str | None = None,
         chat_id: str | None = None,
+        *,
+        color: str | None = None,
+        fields: list[tuple[str, str]] | None = None,
+        action_buttons: list[dict[str, Any]] | None = None,
+        footer_note: str | None = None,
     ) -> bool:
         """飞书长连接收到用户消息后，优先直接回复原消息卡片，失败时回退至同会话发卡或 Webhook。"""
-        color = "green" if ok else "orange"
+        card_color = color or ("green" if ok else "orange")
         if self.feishu_app is not None:
-            if message_id and self.feishu_app.reply_card_to_message(message_id, title, markdown_body, color):
+            if message_id and self.feishu_app.reply_card_to_message(
+                message_id,
+                title,
+                markdown_body,
+                card_color,
+                fields=fields,
+                action_buttons=action_buttons,
+                footer_note=footer_note,
+            ):
                 return True
-            if chat_id and self.feishu_app.send_card_to_chat(chat_id, title, markdown_body, color):
+            if chat_id and self.feishu_app.send_card_to_chat(
+                chat_id,
+                title,
+                markdown_body,
+                card_color,
+                fields=fields,
+                action_buttons=action_buttons,
+                footer_note=footer_note,
+            ):
                 return True
-        return self._post_card(title, markdown_body, color=color)
+        return self._post_card(
+            title,
+            markdown_body,
+            color=card_color,
+            fields=fields,
+            action_buttons=action_buttons,
+            footer_note=footer_note,
+        )
 
-    def _post_card(self, title: str, markdown_body: str, color: str = "blue") -> bool:
-        # 优先使用统一的飞书企业自建应用机器人发卡（单机器人兼顾收指令与主动推告警）
+    def _post_card(
+        self,
+        title: str,
+        markdown_body: str,
+        color: str = "blue",
+        *,
+        fields: list[tuple[str, str]] | None = None,
+        action_buttons: list[dict[str, Any]] | None = None,
+        footer_note: str | None = None,
+    ) -> bool:
+        # 优先使用统一的飞书企业自建应用机器人发卡（支持交互按钮、双列网格与单机器人收发）
         if self.feishu_app is not None:
             chat_id = self.resolve_feishu_chat_id()
             if chat_id:
-                if self.feishu_app.send_card_to_chat(chat_id, title, markdown_body, color):
+                if self.feishu_app.send_card_to_chat(
+                    chat_id,
+                    title,
+                    markdown_body,
+                    color,
+                    fields=fields,
+                    action_buttons=action_buttons,
+                    footer_note=footer_note,
+                ):
                     return True
             else:
                 logger.warning(
@@ -244,7 +478,14 @@ class ChatOpsNotifier:
         if provider == "feishu":
             payload = {
                 "msg_type": "interactive",
-                "card": build_feishu_card(title, markdown_body, color),
+                "card": build_feishu_card(
+                    title,
+                    markdown_body,
+                    color,
+                    fields=fields,
+                    action_buttons=action_buttons,
+                    footer_note=footer_note,
+                ),
             }
         elif provider == "dingtalk":
             payload = {
@@ -266,7 +507,6 @@ class ChatOpsNotifier:
             with httpx.Client(timeout=6.0) as client:
                 resp = client.post(url, json=payload)
                 resp.raise_for_status()
-                # 飞书 / 钉钉 / 企业微信在触发关键词、加签或限流拦截时仍可能返回 HTTP 200，需校验业务错误码
                 try:
                     data = resp.json()
                 except Exception:
@@ -296,62 +536,73 @@ class ChatOpsNotifier:
             and proposal.get("approved_by") == "auto-l1-policy"
         )
         sev = incident["severity"].upper()
-        evidence_lines = "\n".join(f"- {e}" for e in (report.evidence or [])[:3]) or "- 详见详情指令"
-        sops = ", ".join(report.matched_sops) if report.matched_sops else "无"
+        sops = ", ".join(report.matched_sops[:2]) if report.matched_sops else "无"
 
         if auto_done and proposal:
-            title = f"✅ [AI 已自动自愈] {incident['service']} · {incident['id']}"
-            color = "green"
+            title = f"✅ AI 已自动自愈 · {incident['service']}"
             mttr = incident.get("mttr_seconds") or "-"
+            fields = [
+                ("事件编号", f"`{incident['id']}`"),
+                ("闭环 MTTR", f"**`{mttr}s`**"),
+                ("自愈动作", f"`{proposal['action']}`"),
+                ("收敛告警", f"{incident['raw_alert_count']} 条 · {sev}"),
+            ]
             body = (
-                f"**事件级别**：`{sev}` ｜ **收敛告警**：{incident['raw_alert_count']} 条（{', '.join(incident['alert_names'])}）\n"
-                f"**故障摘要**：{report.summary}\n"
-                f"**根因定位**：{report.root_cause}\n"
-                f"**核心证据**：\n{evidence_lines}\n"
-                f"**自愈执行**：`{proposal['action']}` → {proposal.get('execution_output')}\n"
-                f"**健康复检**：`{proposal.get('post_check_status')}` — {proposal.get('post_check_detail')}\n"
-                f"**闭环 MTTR**：`{mttr}s` ｜ 命中 SOP：`{sops}`"
+                f"**根因**：{_clip(report.root_cause, 95)}\n"
+                f"**执行**：{_clip(proposal.get('execution_output'), 85)}\n"
+                f"**复检**：`{proposal.get('post_check_status')}` — {_clip(proposal.get('post_check_detail'), 70)}\n"
+                f"**闭环 MTTR**：`{mttr}s`"
             )
-            return self._post_card(title, body, color=color)
+            footer = f"命中 SOP：{sops} ｜ 查看完整证据请发：详情 {incident['id']}"
+            return self._post_card(title, body, color="green", fields=fields, footer_note=footer)
 
         color = "red" if sev == "CRITICAL" else "orange"
-        title = f"🚨 [{sev} 待处置] {incident['service']} · {incident['id']}"
+        title = f"🚨 待处置 [{sev}] · {incident['service']}"
+        ev_items = [f"- {_clip(e, 72)}" for e in (report.evidence or [])[:2]]
+        ev_block = "\n".join(ev_items) if ev_items else "- 详见完整诊断报告"
 
-        action_block = ""
+        fields = [
+            ("事件编号", f"`{incident['id']}`"),
+            ("收敛告警", f"{incident['raw_alert_count']} 条（{', '.join(incident['alert_names'][:2])}）"),
+        ]
+        buttons: list[dict[str, Any]] = []
+        extra_line = ""
+        footer = f"SOP：{sops} ｜ 诊断耗时 {round(report.diagnosis_duration_ms / 1000.0, 1)}s"
+
         if proposal:
             act = proposal["action"]
             act_label = ACTION_METADATA.get(act, {}).get("label", act)
             native_cmd = native_command_for(act, proposal["target"], self.cfg.host_project_dir)
+            fields.append(("建议动作", f"[{proposal['risk_level']}] {act_label}"))
+            fields.append(("目标对象", f"`{proposal['target']}`"))
+
             if proposal.get("status") == "blocked_guardrail":
-                action_block = (
-                    f"**护栏拦截**：{proposal.get('execution_output')}\n"
-                    f"**原生参考命令**：`{native_cmd}`\n"
-                    f"**操作指引**：人工处理后回复 `结单 {incident['id']}`"
+                extra_line = (
+                    f"**护栏拦截**：{_clip(proposal.get('execution_output'), 85)}\n"
+                    f"**原生命令**：`{native_cmd}`"
                 )
+                footer = f"人工处理后可回复：结单 {incident['id']} ｜ {footer}"
             elif act == "manual_escalation":
-                action_block = (
-                    f"**建议方案**：`[{proposal['risk_level']}]` {act_label}（高危红线，需人工介入）\n"
-                    f"**原生排查命令**：`{native_cmd}`\n"
-                    f"**操作指引**：人工排查修复后回复 `结单 {incident['id']}`"
-                )
+                extra_line = f"**高危红线**：需人工介入排查\n**参考命令**：`{native_cmd}`"
+                footer = f"处理后回复：结单 {incident['id']} ｜ {footer}"
             else:
-                action_block = (
-                    f"**建议方案**：`[{proposal['risk_level']}]` {act_label}（`{act}` → `{proposal['target']}`）\n"
-                    f"**对应原生命令**：`{native_cmd}`\n"
-                    f"**快捷指挥 AI 修复**：觉得方案没问题，直接在群里回复 **`执行 {proposal['id']}`**（免登服务器，自动复检闭环）\n"
-                    f"**其他操作**：回复 `驳回 {proposal['id']} 原因` ｜ `详情 {incident['id']}`"
-                )
+                extra_line = f"**参考命令**：`{native_cmd}`"
+                buttons = build_proposal_action_buttons(proposal)
+                footer = f"提案 {proposal['id']} ｜ 点下方按钮一键执行，或回复 详情 {incident['id']}"
 
         body = (
-            f"**收敛告警**：{incident['raw_alert_count']} 条（{', '.join(incident['alert_names'])}）\n"
-            f"**故障摘要**：{report.summary}\n"
-            f"**根因定位**：{report.root_cause}\n"
-            f"**核心证据**：\n{evidence_lines}\n"
-            f"**命中 SOP**：`{sops}` ｜ **推理耗时**：{round(report.diagnosis_duration_ms / 1000.0, 1)}s\n"
-            f"---\n"
-            f"{action_block}"
+            f"**根因**：{_clip(report.root_cause, 95)}\n"
+            f"**关键证据**：\n{ev_block}\n"
+            + (f"{extra_line}" if extra_line else "")
         )
-        return self._post_card(title, body, color=color)
+        return self._post_card(
+            title,
+            body,
+            color=color,
+            fields=fields,
+            action_buttons=buttons or None,
+            footer_note=footer,
+        )
 
     def send_resolution_notice(
         self,
@@ -359,26 +610,44 @@ class ChatOpsNotifier:
         reason: str,
         post_check_detail: str = "",
     ) -> bool:
-        title = f"✅ [已恢复闭环] {incident['service']} · {incident['id']}"
+        title = f"✅ 已恢复闭环 · {incident['service']}"
         mttr = incident.get("mttr_seconds")
-        mttr_str = f"{mttr} 秒" if mttr is not None else "-"
-        body = (
-            f"**事件摘要**：{incident.get('title')}\n"
-            f"**恢复说明**：{reason}\n"
-            + (f"**健康复检**：{post_check_detail}\n" if post_check_detail else "")
-            + f"**实测 MTTR**：`{mttr_str}`"
-        )
-        return self._post_card(title, body, color="green")
+        mttr_str = f"{mttr}s" if mttr is not None else "-"
+        fields = [
+            ("事件编号", f"`{incident['id']}`"),
+            ("实测 MTTR", f"**`{mttr_str}`**"),
+        ]
+        body = f"**恢复说明**：{_clip(reason, 90)}"
+        if post_check_detail:
+            body += f"\n**健康复检**：{_clip(post_check_detail, 85)}"
+        return self._post_card(title, body, color="green", fields=fields)
 
-    def send_command_reply(self, title: str, markdown_body: str, ok: bool = True) -> bool:
-        return self._post_card(title, markdown_body, color="green" if ok else "orange")
+    def send_command_reply(
+        self,
+        title: str,
+        markdown_body: str,
+        ok: bool = True,
+        *,
+        fields: list[tuple[str, str]] | None = None,
+        action_buttons: list[dict[str, Any]] | None = None,
+        footer_note: str | None = None,
+    ) -> bool:
+        return self._post_card(
+            title,
+            markdown_body,
+            color="green" if ok else "orange",
+            fields=fields,
+            action_buttons=action_buttons,
+            footer_note=footer_note,
+        )
 
 
 class ChatOpsCommandRouter:
     """
-    双向 ChatOps 群聊指令路由引擎：
-    支持运维人员直接在飞书/钉钉/企业微信群发一条消息，远程批准 AI 执行安全修复、
-    驳回方案、查询详情/状态/审计、开关自动自愈、清理已闭环历史数据。
+    企业级双轨安全路由引擎：
+    - 轨道 1（确定性快路径）：变更与快捷查询指令 0ms 精确匹配，杜绝误操作
+    - 轨道 2（自然语言 AI 助手）：未命中固定指令时路由给大模型 + 5 个只读 L0 工具实时查真数据；
+      若识别出变更意图且存在待审批提案，自动附带交互式「确认执行 / 驳回」按钮卡片。
     """
 
     def __init__(
@@ -387,11 +656,13 @@ class ChatOpsCommandRouter:
         db: Database,
         remediator: RemediationEngine,
         notifier: ChatOpsNotifier,
+        agent: "DiagnosticAgent | None" = None,
     ):
         self.cfg = cfg
         self.db = db
         self.remediator = remediator
         self.notifier = notifier
+        self.agent = agent
         self._seen_lock = threading.Lock()
         self._seen_events: deque[str] = deque(maxlen=500)
         self._seen_set: set[str] = set()
@@ -412,7 +683,6 @@ class ChatOpsCommandRouter:
 
     @staticmethod
     def _clean_text(raw: str) -> str:
-        # 剥离飞书 @_user_1、钉钉/企微 @机器人 提及前缀
         txt = re.sub(r"@_user_\d+", "", raw or "")
         txt = re.sub(r"@[\w\-\u4e00-\u9fff]+", "", txt)
         return " ".join(txt.strip().split())
@@ -427,28 +697,43 @@ class ChatOpsCommandRouter:
     ) -> dict[str, Any]:
         text = self._clean_text(raw_text)
         if not text:
-            return self._finish("OpsPilot 群聊指令帮助", self._help_text(), ok=True, push_reply=push_reply)
+            return self._finish(
+                "OpsPilot 运维助手",
+                self._help_text(),
+                ok=True,
+                push_reply=push_reply,
+                color="blue",
+                footer_note="💡 日常巡检可直接用自然语言提问；变更操作会弹出按钮确认",
+            )
 
         parts = text.split()
         cmd = parts[0].lower()
         rest = parts[1:]
 
+        # --- 轨道 1：确定性快路径 ---
         if cmd in ("在吗", "你好", "hi", "hello", "ping", "在么"):
             bound = self.notifier.resolve_feishu_chat_id() if self.cfg.feishu_app_enabled else None
-            bind_line = f"\n- **告警推送群**：`{bound}`（已绑定）" if bound else ""
-            intro = (
-                f"✅ **OpsPilot 智能运维助手在线！**\n"
-                f"- **AI 引擎**：`{self.cfg.effective_llm_mode}` ({self.cfg.llm_model}) ｜ **自动自愈**：`{'已开启' if self.cfg.auto_remediate_l1 else '已关闭'}`"
-                f"{bind_line}\n\n"
-                f"{self._help_text()}"
+            fields = [
+                ("AI 引擎", f"`{self.cfg.llm_model}` ({self.cfg.effective_llm_mode})"),
+                ("自动自愈", "✅ 已开启" if self.cfg.auto_remediate_l1 else "⏸️ 已关闭"),
+            ]
+            if bound:
+                fields.append(("推送群状态", "✅ 已自动绑定"))
+            return self._finish(
+                "🤖 OpsPilot 运维助手在线",
+                self._help_text(),
+                ok=True,
+                push_reply=push_reply,
+                color="green",
+                fields=fields,
+                footer_note="💡 直接提问即可实时查监控；涉及变更会自动弹出确认按钮",
             )
-            return self._finish("OpsPilot 运维助手在线", intro, ok=True, push_reply=push_reply)
 
         if cmd in ("绑定本群", "绑定群", "绑定", "bind"):
             if not chat_id:
                 return self._finish(
                     "无法识别会话 ID",
-                    "请在飞书群里直接 `@机器人 绑定本群`，或在 `.env` 中设置 `FEISHU_CHAT_ID`。",
+                    "请在飞书群里直接 `@机器人 绑定本群`，或在 `.env` 设置 `FEISHU_CHAT_ID`。",
                     ok=False,
                     push_reply=push_reply,
                 )
@@ -460,15 +745,23 @@ class ChatOpsCommandRouter:
                 detail=f"绑定飞书默认告警推送会话：{chat_id}（type={chat_type or 'group'}）",
             )
             return self._finish(
-                "✅ 已绑定当前会话为告警推送目标",
-                f"已将当前会话（`{chat_id}`）持久化为 OpsPilot 默认推送目标，后续所有 AI 诊断、自动自愈与恢复闭环卡片都将自动发送到这里。",
+                "✅ 已绑定当前群聊",
+                "后续所有告警诊断、AI 自愈与恢复通知将统一推送到本群。",
                 ok=True,
                 push_reply=push_reply,
+                fields=[("会话 ID", f"`{chat_id}`"), ("持久化", "重启不丢失")],
                 extra={"chat_id": chat_id},
             )
 
         if cmd in ("帮助", "help", "?", "指令"):
-            return self._finish("OpsPilot 群聊指令帮助", self._help_text(), ok=True, push_reply=push_reply)
+            return self._finish(
+                "OpsPilot 使用速查",
+                self._help_text(),
+                ok=True,
+                push_reply=push_reply,
+                color="blue",
+                footer_note="💡 也可以直接用自然语言提问，如：服务器现在负载高不高？",
+            )
 
         if cmd in ("状态", "总览", "stats", "status"):
             return self._cmd_stats(push_reply)
@@ -482,7 +775,7 @@ class ChatOpsCommandRouter:
         if cmd in ("执行", "批准", "修复", "同意", "approve", "exec", "fix"):
             return self._cmd_approve(
                 rem_id=rest[0] if rest else None,
-                comment=" ".join(rest[1:]) if len(rest) > 1 else "经 ChatOps 群聊消息批准由 AI 执行",
+                comment=" ".join(rest[1:]) if len(rest) > 1 else "经 ChatOps 批准由 AI 执行",
                 operator=operator,
                 push_reply=push_reply,
             )
@@ -490,7 +783,7 @@ class ChatOpsCommandRouter:
         if cmd in ("驳回", "拒绝", "reject"):
             return self._cmd_reject(
                 rem_id=rest[0] if rest else None,
-                comment=" ".join(rest[1:]) if len(rest) > 1 else "经 ChatOps 群聊评估驳回提案",
+                comment=" ".join(rest[1:]) if len(rest) > 1 else "经 ChatOps 评估驳回提案",
                 operator=operator,
                 push_reply=push_reply,
             )
@@ -498,7 +791,7 @@ class ChatOpsCommandRouter:
         if cmd in ("结单", "关闭", "resolve", "close"):
             return self._cmd_resolve(
                 inc_id=rest[0] if rest else None,
-                comment=" ".join(rest[1:]) if len(rest) > 1 else "经 ChatOps 群聊手动结单",
+                comment=" ".join(rest[1:]) if len(rest) > 1 else "经 ChatOps 手动结单",
                 operator=operator,
                 push_reply=push_reply,
             )
@@ -518,19 +811,48 @@ class ChatOpsCommandRouter:
         if cmd in ("清理历史", "清理", "prune", "clean"):
             return self._cmd_prune(rest[0] if rest else None, operator, push_reply)
 
+        # --- 轨道 2：自然语言只读 AI 运维助手 ---
+        if self.agent is not None:
+            return self._cmd_ai_chat(text, push_reply)
+
         return self._finish(
-            "未识别的群聊指令",
+            "OpsPilot 使用速查",
             f"未识别指令：`{text}`\n\n{self._help_text()}",
             ok=False,
             push_reply=push_reply,
         )
 
     def _finish(
-        self, title: str, reply: str, ok: bool = True, push_reply: bool = False, extra: dict[str, Any] | None = None
+        self,
+        title: str,
+        reply: str,
+        ok: bool = True,
+        push_reply: bool = False,
+        extra: dict[str, Any] | None = None,
+        *,
+        color: str | None = None,
+        fields: list[tuple[str, str]] | None = None,
+        action_buttons: list[dict[str, Any]] | None = None,
+        footer_note: str | None = None,
     ) -> dict[str, Any]:
         if push_reply:
-            self.notifier.send_command_reply(title, reply, ok=ok)
-        res: dict[str, Any] = {"ok": ok, "title": title, "reply": reply}
+            self.notifier.send_command_reply(
+                title,
+                reply,
+                ok=ok,
+                fields=fields,
+                action_buttons=action_buttons,
+                footer_note=footer_note,
+            )
+        res: dict[str, Any] = {
+            "ok": ok,
+            "title": title,
+            "reply": reply,
+            "color": color or ("green" if ok else "orange"),
+            "fields": fields,
+            "action_buttons": action_buttons,
+            "footer_note": footer_note,
+        }
         if extra:
             res.update(extra)
         return res
@@ -538,57 +860,179 @@ class ChatOpsCommandRouter:
     @staticmethod
     def _help_text() -> str:
         return (
-            "直接回复以下任一指令即可远程操控 OpsPilot（免登服务器）：\n"
-            "- **`执行 <提案ID>`**（或 `修复`）：批准 AI 安全执行白名单修复 + 自动复检闭环\n"
-            "- **`驳回 <提案ID> [原因]`**：否决不合适的 AI 方案并记录审计日志\n"
-            "- **`结单 <事件ID> [备注]`**：手动兜底关闭压测单或人工处理单并算 MTTR\n"
-            "- **`活跃`** / **`状态`**：查看当前活跃故障或降噪率/MTTR 运行总览\n"
-            "- **`详情 <事件ID>`** / **`审计 [事件ID]`**：查看 AI 证据链或专属审计日志\n"
-            "- **`开启自愈`** / **`关闭自愈`**：动态开关白名单 AI 自动自愈\n"
-            "- **`清理历史 <天数>`**：安全清理超期已闭环记录并回收空间（如 `清理历史 7` 或 `清理历史 0`）\n"
-            "- **`绑定本群`**：将当前飞书群设为默认告警与 AI 诊断推送目标"
+            "**💬 自然语言直接提问**（只读查真数据）\n"
+            "- 问巡检：`看看服务器现在负载和容器正常吗？`\n"
+            "- 问排障：`最近一次故障是什么原因？` / `遇到 OOM 怎么查？`\n"
+            "- 问修复：`帮我把刚才那个故障修了吧`（弹出确认按钮）\n\n"
+            "**⚡ 常用快捷指令**\n"
+            "- `状态` ｜ `活跃` ｜ `详情 <事件ID>` ｜ `审计`\n"
+            "- `开启自愈` ｜ `关闭自愈` ｜ `清理历史 7`（或 `0`）｜ `绑定本群`"
+        )
+
+    def _cmd_ai_chat(self, question: str, push_reply: bool) -> dict[str, Any]:
+        """轨道 2：自然语言只读运维对话，若识别到修复意图且有待处置提案则自动附带一键审批按钮。"""
+        stats = self.db.get_dashboard_stats()
+        active_incs = self.db.list_incidents(limit=3, active_only=True)
+        pending_rems = self.db.list_pending_remediations()
+        recent_incs = self.db.list_incidents(limit=3)
+
+        ctx = {
+            "stats": {
+                "active_incidents": stats["active_incidents"],
+                "resolved_incidents": stats["resolved_incidents"],
+                "pending_approvals": stats["pending_approvals"],
+                "noise_reduction_rate": stats["noise_reduction_rate"],
+                "avg_mttr_seconds": stats["avg_mttr_seconds"],
+                "auto_remediate_l1": self.cfg.auto_remediate_l1,
+            },
+            "active_incidents": [
+                {
+                    "id": i["id"],
+                    "service": i["service"],
+                    "severity": i["severity"],
+                    "status": i["status"],
+                    "summary": (i.get("diagnosis") or {}).get("summary") or i["title"],
+                }
+                for i in active_incs
+            ],
+            "pending_proposals": [
+                {
+                    "id": p["id"],
+                    "incident_id": p["incident_id"],
+                    "action": p["action"],
+                    "target": p["target"],
+                    "risk_level": p["risk_level"],
+                }
+                for p in pending_rems[:3]
+            ],
+            "recent_incidents": [
+                {
+                    "id": i["id"],
+                    "service": i["service"],
+                    "status": i["status"],
+                    "mttr_seconds": i.get("mttr_seconds"),
+                    "summary": (i.get("diagnosis") or {}).get("summary") or i["title"],
+                }
+                for i in recent_incs
+            ],
+        }
+
+        ai_res = self.agent.chat_answer(question, ctx)  # type: ignore[union-attr]
+        answer = ai_res["answer"]
+        tools_used = ai_res.get("tools_used") or []
+
+        # 判断是否需要附带可点击的「确认执行修复 / 驳回」卡片按钮
+        q_low = question.lower()
+        wants_action = any(k in q_low for k in REPAIR_INTENT_KEYWORDS)
+        actionable_pending = [
+            p for p in pending_rems if p.get("action") != "manual_escalation"
+        ]
+        target_prop: dict[str, Any] | None = None
+        if actionable_pending:
+            for p in actionable_pending:
+                if p["id"].lower() in q_low or p["id"] in answer:
+                    target_prop = p
+                    break
+            if target_prop is None and wants_action:
+                target_prop = actionable_pending[0]
+
+        fields: list[tuple[str, str]] | None = None
+        buttons: list[dict[str, Any]] | None = None
+        color = "blue"
+        title = "🤖 OpsPilot 运维助手"
+
+        if target_prop:
+            act_label = ACTION_METADATA.get(target_prop["action"], {}).get(
+                "label", target_prop["action"]
+            )
+            title = f"⚡ 待确认操作 · {target_prop['id']}"
+            color = "orange"
+            fields = [
+                ("建议动作", f"[{target_prop['risk_level']}] {act_label}"),
+                ("目标对象", f"`{target_prop['target']}`"),
+            ]
+            buttons = build_proposal_action_buttons(target_prop)
+
+        footer_parts: list[str] = []
+        if tools_used:
+            footer_parts.append(f"🔍 已实时只读取证：{', '.join(tools_used)}")
+        if target_prop:
+            footer_parts.append("点击上方按钮即可安全执行并自动复检")
+        else:
+            footer_parts.append("只读问答模式 · 绝不越权变更生产环境")
+
+        return self._finish(
+            title,
+            answer,
+            ok=True,
+            push_reply=push_reply,
+            color=color,
+            fields=fields,
+            action_buttons=buttons,
+            footer_note=" ｜ ".join(footer_parts),
+            extra={"ai_chat": True, "tools_used": tools_used},
         )
 
     def _cmd_stats(self, push_reply: bool) -> dict[str, Any]:
         s = self.db.get_dashboard_stats()
         mttr = f"{s['avg_mttr_seconds']}s" if s["avg_mttr_seconds"] is not None else "暂无"
-        auto_txt = "已开启" if self.cfg.auto_remediate_l1 else "已关闭"
+        auto_txt = "✅ 已开启" if self.cfg.auto_remediate_l1 else "⏸️ 已关闭"
+        fields = [
+            ("告警降噪率", f"**`{s['noise_reduction_rate']}%`**（抑 {s['suppressed_alerts']}/{s['total_firing_alerts']}）"),
+            ("活跃 / 已闭环", f"`{s['active_incidents']}` / `{s['resolved_incidents']}`"),
+            ("自愈 / 人工", f"`{s['auto_remediated_count']}` / `{s['manual_remediated_count']}`"),
+            ("平均 MTTR", f"`{mttr}`"),
+            ("AI 引擎", f"`{self.cfg.llm_model}`"),
+            ("自动自愈", auto_txt),
+        ]
         body = (
-            f"- **AI 引擎**：`{self.cfg.effective_llm_mode}` ({self.cfg.llm_model})\n"
-            f"- **告警降噪率**：`{s['noise_reduction_rate']}%`（抑制 {s['suppressed_alerts']}/{s['total_firing_alerts']} 条）\n"
-            f"- **故障事件**：活跃 `{s['active_incidents']}` ｜ 已闭环 `{s['resolved_incidents']}` ｜ 待处置 `{s['pending_approvals']}`\n"
-            f"- **自愈统计**：AI 自动自愈 `{s['auto_remediated_count']}` ｜ 人工/群聊核销 `{s['manual_remediated_count']}`\n"
-            f"- **平均诊断 / MTTR**：`{round((s['avg_diagnosis_ms'] or 0) / 1000.0, 1)}s` / `{mttr}`\n"
-            f"- **自动自愈开关**：`{auto_txt}`（托管容器：`{', '.join(self.cfg.managed_containers)}`）"
+            f"告警降噪率 `{s['noise_reduction_rate']}%` ｜ 待处置提案 `{s['pending_approvals']}` 条 ｜ "
+            f"托管容器：`{', '.join(self.cfg.managed_containers)}`"
         )
-        return self._finish("OpsPilot 运行总览", body, ok=True, push_reply=push_reply, extra={"stats": s})
+        return self._finish(
+            "📊 OpsPilot 运行总览",
+            body,
+            ok=True,
+            push_reply=push_reply,
+            color="blue",
+            fields=fields,
+            extra={"stats": s},
+        )
 
     def _cmd_active(self, push_reply: bool) -> dict[str, Any]:
-        items = self.db.list_incidents(limit=10, active_only=True)
+        items = self.db.list_incidents(limit=8, active_only=True)
         if not items:
             return self._finish(
-                "当前无活跃故障",
-                "✅ 当前活跃故障为 **0 条**，系统健康运行中！",
+                "✅ 当前无活跃故障",
+                "活跃故障为 **0 条**，全部服务健康运行中。",
                 ok=True,
                 push_reply=push_reply,
+                color="green",
                 extra={"count": 0},
             )
         lines = []
+        first_actionable: dict[str, Any] | None = None
         for inc in items:
             rems = self.db.list_remediations(incident_id=inc["id"], limit=1)
             rem = rems[0] if rems else None
             diag = inc.get("diagnosis") or {}
-            hint = f"回复 `执行 {rem['id']}`" if rem and rem["status"] == "pending_approval" else f"状态 `{inc['status']}`"
+            if first_actionable is None and rem and rem["status"] == "pending_approval" and rem["action"] != "manual_escalation":
+                first_actionable = rem
+            tag = f"`{rem['id']}`" if rem else f"`{inc['status']}`"
             lines.append(
-                f"- **{inc['id']}** `[{inc['severity'].upper()}]` {inc['service']}（收敛 {inc['raw_alert_count']} 条）\n"
-                f"  摘要：{diag.get('summary') or inc['title']}\n"
-                f"  操作：{hint}"
+                f"- **`{inc['id']}`** [{inc['severity'].upper()}] {inc['service']} · {tag}\n"
+                f"  {_clip(diag.get('summary') or inc['title'], 75)}"
             )
+        buttons = build_proposal_action_buttons(first_actionable) if len(items) == 1 and first_actionable else None
+        footer = "点击下方按钮可直接处置当前故障" if buttons else "发送 详情 <事件ID> 查看证据链"
         return self._finish(
-            f"当前活跃故障（{len(items)} 条）",
+            f"🚨 当前活跃故障（{len(items)} 条）",
             "\n".join(lines),
             ok=True,
             push_reply=push_reply,
+            color="orange",
+            action_buttons=buttons,
+            footer_note=footer,
             extra={"count": len(items)},
         )
 
@@ -603,15 +1047,25 @@ class ChatOpsCommandRouter:
             return self._finish("未找到事件", f"未找到事件 `{inc_id}`。", ok=False, push_reply=push_reply)
         diag = inc.get("diagnosis") or {}
         traces = diag.get("tool_traces") or []
-        trace_txt = "\n".join(f"  {t['step']}. `{t['tool']}` → {t['summary']}" for t in traces[:6]) or "  暂无"
-        ev_txt = "\n".join(f"  - {e}" for e in (diag.get("evidence") or [])[:5]) or "  暂无"
-        body = (
-            f"**服务**：`{inc['service']}` ｜ **级别**：`{inc['severity'].upper()}` ｜ **状态**：`{inc['status']}`\n"
-            f"**根因定位**：{diag.get('root_cause') or inc['title']}\n"
-            f"**证据链**：\n{ev_txt}\n"
-            f"**只读取证工具链（{len(traces)} 步）**：\n{trace_txt}"
+        ev_txt = "\n".join(f"- {_clip(e, 75)}" for e in (diag.get("evidence") or [])[:3]) or "- 暂无"
+        tool_names = ", ".join(t["tool"] for t in traces[:6]) or "无"
+        rems = self.db.list_remediations(incident_id=inc["id"], limit=1)
+        buttons = build_proposal_action_buttons(rems[0]) if rems else None
+        fields = [
+            ("服务", f"`{inc['service']}`"),
+            ("状态", f"`{inc['status']}` · {inc['severity'].upper()}"),
+        ]
+        body = f"**根因**：{_clip(diag.get('root_cause') or inc['title'], 140)}\n**证据链**：\n{ev_txt}"
+        return self._finish(
+            f"🔎 故障详情 · {inc['id']}",
+            body,
+            ok=True,
+            push_reply=push_reply,
+            color="blue",
+            fields=fields,
+            action_buttons=buttons or None,
+            footer_note=f"只读取证工具（{len(traces)} 步）：{tool_names}",
         )
-        return self._finish(f"故障详情 · {inc['id']}", body, ok=True, push_reply=push_reply)
 
     def _cmd_approve(
         self, rem_id: str | None, comment: str, operator: str, push_reply: bool
@@ -624,7 +1078,7 @@ class ChatOpsCommandRouter:
                 ids = "\n".join(f"- `{p['id']}`（{p['action']} → {p['target']}）" for p in pending[:5])
                 return self._finish(
                     "请指定具体提案 ID",
-                    f"当前存在 {len(pending)} 条待处置提案，为防误操作请明确指定 ID（例如 `执行 {pending[0]['id']}`）：\n{ids}",
+                    f"当前有 {len(pending)} 条待处置提案，请指定 ID（如 `执行 {pending[0]['id']}`）：\n{ids}",
                     ok=False,
                     push_reply=push_reply,
                 )
@@ -644,23 +1098,26 @@ class ChatOpsCommandRouter:
         st = updated["status"]
         ok = st == "succeeded"
         title = (
-            f"✅ [ChatOps 修复成功] {updated['action']} · {updated['id']}"
+            f"✅ 修复成功 · {updated['action']}"
             if ok
-            else (f"🛡️ [安全护栏拦截] {updated['id']}" if st == "blocked_guardrail" else f"❌ [修复执行失败] {updated['id']}")
+            else (f"🛡️ 护栏拦截 · {updated['id']}" if st == "blocked_guardrail" else f"❌ 修复失败 · {updated['id']}")
         )
-        body = (
-            f"**关联事件**：`{updated['incident_id']}` ｜ **操作人**：`{operator}`\n"
-            f"**执行动作**：`{updated['action']}` → `{updated['target']}`\n"
-            f"**执行输出**：{updated.get('execution_output')}\n"
-            + (
-                f"**健康复检**：`{updated.get('post_check_status')}` — {updated.get('post_check_detail')}\n"
-                if updated.get("post_check_detail")
-                else ""
-            )
-            + f"**事件状态**：`{inc.get('status', '-')}`"
-            + (f" ｜ **MTTR**：`{inc['mttr_seconds']}s`" if inc.get("mttr_seconds") else "")
+        fields = [
+            ("提案 / 事件", f"`{updated['id']}` / `{updated['incident_id']}`"),
+            ("状态 / MTTR", f"`{inc.get('status', '-')}` · `{inc.get('mttr_seconds') or '-'}s`"),
+        ]
+        body = f"**执行**：{_clip(updated.get('execution_output'), 95)}"
+        if updated.get("post_check_detail"):
+            body += f"\n**复检**：`{updated.get('post_check_status')}` — {_clip(updated.get('post_check_detail'), 85)}"
+        return self._finish(
+            title,
+            body,
+            ok=ok,
+            push_reply=push_reply,
+            fields=fields,
+            footer_note=f"操作人：{operator}",
+            extra={"remediation": updated, "incident": inc},
         )
-        return self._finish(title, body, ok=ok, push_reply=push_reply, extra={"remediation": updated, "incident": inc})
 
     def _cmd_reject(
         self, rem_id: str | None, comment: str, operator: str, push_reply: bool
@@ -671,11 +1128,21 @@ class ChatOpsCommandRouter:
             updated = self.remediator.reject_proposal(rem_id, operator=operator, comment=comment)
         except ValueError as exc:
             return self._finish("驳回失败", f"❌ {exc}", ok=False, push_reply=push_reply)
-        body = (
-            f"已否决提案 `{updated['id']}`（关联事件 `{updated['incident_id']}`），原因：{comment}\n"
-            f"如已人工修复，可回复 `结单 {updated['incident_id']}` 闭环。"
+        fields = [
+            ("提案编号", f"`{updated['id']}`"),
+            ("关联事件", f"`{updated['incident_id']}`"),
+        ]
+        body = f"已否决该提案（原因：{_clip(comment, 70)}），未执行任何生产变更。"
+        return self._finish(
+            f"🚫 已驳回提案 · {updated['id']}",
+            body,
+            ok=True,
+            push_reply=push_reply,
+            color="grey",
+            fields=fields,
+            footer_note=f"操作人：{operator} ｜ 人工修复后可回复：结单 {updated['incident_id']}",
+            extra={"remediation": updated},
         )
-        return self._finish(f"已驳回提案 · {updated['id']}", body, ok=True, push_reply=push_reply, extra={"remediation": updated})
 
     def _cmd_resolve(
         self, inc_id: str | None, comment: str, operator: str, push_reply: bool
@@ -696,25 +1163,32 @@ class ChatOpsCommandRouter:
             incident_id=inc_id,
             detail=f"经 ChatOps 群聊手动结单，MTTR = {mttr}s。备注：{comment}",
         )
-        body = f"事件 `{inc_id}` 已手动关闭，实测 **MTTR = `{mttr}s`**。\n备注：{comment}"
-        return self._finish(f"✅ 已手动结单 · {inc_id}", body, ok=True, push_reply=push_reply, extra={"incident": updated})
+        return self._finish(
+            f"✅ 已手动结单 · {inc_id}",
+            f"备注：{_clip(comment, 80)}",
+            ok=True,
+            push_reply=push_reply,
+            fields=[("事件编号", f"`{inc_id}`"), ("实测 MTTR", f"**`{mttr}s`**")],
+            footer_note=f"操作人：{operator}",
+            extra={"incident": updated},
+        )
 
     def _cmd_audit(self, arg: str | None, push_reply: bool) -> dict[str, Any]:
         if arg and arg.upper().startswith("INC-"):
             inc_id = arg.upper()
-            rows = self.db.list_audit_logs(incident_id=inc_id, limit=15)
-            title = f"事件审计时间线 · {inc_id}"
+            rows = self.db.list_audit_logs(incident_id=inc_id, limit=10)
+            title = f"📜 审计时间线 · {inc_id}"
         else:
-            limit = int(arg) if (arg and arg.isdigit()) else 8
-            rows = self.db.list_audit_logs(limit=max(1, min(limit, 20)))
-            title = f"最近安全审计日志（{len(rows)} 条）"
+            limit = int(arg) if (arg and arg.isdigit()) else 6
+            rows = self.db.list_audit_logs(limit=max(1, min(limit, 15)))
+            title = f"📜 最近审计日志（{len(rows)} 条）"
         if not rows:
-            return self._finish(title, "暂无审计记录。", ok=True, push_reply=push_reply)
+            return self._finish(title, "暂无审计记录。", ok=True, push_reply=push_reply, color="blue")
         lines = []
         for r in rows:
             ts = datetime.datetime.fromtimestamp(r["created_at"]).strftime("%m-%d %H:%M:%S")
-            lines.append(f"- `{ts}` [{r['actor']}/{r['event_type']}] {r['detail']}")
-        return self._finish(title, "\n".join(lines), ok=True, push_reply=push_reply)
+            lines.append(f"- `{ts}` **[{r['event_type']}]** {_clip(r['detail'], 68)}")
+        return self._finish(title, "\n".join(lines), ok=True, push_reply=push_reply, color="blue")
 
     def _cmd_toggle_auto(self, enabled: bool, operator: str, push_reply: bool) -> dict[str, Any]:
         self.cfg.auto_remediate_l1 = enabled
@@ -724,17 +1198,24 @@ class ChatOpsCommandRouter:
             detail=f"经 ChatOps 切换 AI 自动自愈开关：auto_remediate_l1={enabled}",
         )
         txt = (
-            "已**开启**白名单 AI 自动自愈（托管无状态容器与低风险清理自动执行，宿主机/未托管服务仍需人工处理）。"
+            "白名单内的低风险清理与托管容器恢复将由 **AI 自动执行并复检**。"
             if enabled
-            else "已**关闭** AI 自动自愈（后续故障将仅推送诊断方案，等待群消息 `执行 <提案ID>` 或人工处理）。"
+            else "后续故障将仅推送诊断卡片与**审批按钮**，等待人工点击确认后再执行。"
         )
-        return self._finish("风控策略已更新", txt, ok=True, push_reply=push_reply)
+        return self._finish(
+            "⚙️ 自动自愈已开启" if enabled else "⏸️ 自动自愈已关闭",
+            txt,
+            ok=True,
+            push_reply=push_reply,
+            color="green" if enabled else "orange",
+            footer_note=f"操作人：{operator}",
+        )
 
     def _cmd_prune(self, days_arg: str | None, operator: str, push_reply: bool) -> dict[str, Any]:
         if days_arg is None or not days_arg.isdigit():
             return self._finish(
                 "请指定保留天数",
-                "用法：`清理历史 <保留天数>`\n- `清理历史 7`：清理 7 天前的已闭环历史与旧日志\n- `清理历史 0`：清空全部已闭环历史（绝不删除活跃故障）",
+                "示例：`清理历史 7`（清 7 天前）或 `清理历史 0`（清全部已闭环，不删活跃故障）。",
                 ok=False,
                 push_reply=push_reply,
             )
@@ -748,11 +1229,18 @@ class ChatOpsCommandRouter:
                 f"原始告警 {res['deleted_raw_alerts']} 条、审计日志 {res['deleted_audit_logs']} 条"
             ),
         )
-        body = (
-            f"已按 **{days} 天保留策略** 完成安全清理并执行 SQLite `VACUUM` 回收空间（活跃故障已完整保留）：\n"
-            f"- 清理已闭环事件：`{res['deleted_incidents']}` 条\n"
-            f"- 清理原始告警：`{res['deleted_raw_alerts']}` 条\n"
-            f"- 清理旧修复提案：`{res['deleted_remediations']}` 条\n"
-            f"- 清理旧审计日志：`{res['deleted_audit_logs']}` 条"
+        fields = [
+            ("已闭环事件", f"清理 `{res['deleted_incidents']}` 条"),
+            ("原始告警", f"清理 `{res['deleted_raw_alerts']}` 条"),
+            ("旧修复提案", f"清理 `{res['deleted_remediations']}` 条"),
+            ("旧审计日志", f"清理 `{res['deleted_audit_logs']}` 条"),
+        ]
+        return self._finish(
+            f"🧹 历史清理完成（保留 {days} 天）",
+            "已完成 SQLite `VACUUM` 空间回收，当前活跃故障已完整保留。",
+            ok=True,
+            push_reply=push_reply,
+            color="green",
+            fields=fields,
+            extra=res,
         )
-        return self._finish("✅ 历史数据清理完成", body, ok=True, push_reply=push_reply, extra=res)

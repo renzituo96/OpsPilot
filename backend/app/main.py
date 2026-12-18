@@ -37,7 +37,7 @@ def create_app(cfg: Settings | None = None, enable_reconciler: bool = True) -> F
     remediator = RemediationEngine(db=db, cfg=active_cfg)
     notifier = ChatOpsNotifier(cfg=active_cfg, db=db)
     chatops_router = ChatOpsCommandRouter(
-        cfg=active_cfg, db=db, remediator=remediator, notifier=notifier
+        cfg=active_cfg, db=db, remediator=remediator, notifier=notifier, agent=agent
     )
     feishu_ws = FeishuLongConnectionRunner(
         cfg=active_cfg, db=db, notifier=notifier, chatops_router=chatops_router

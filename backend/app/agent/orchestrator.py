@@ -23,6 +23,19 @@ ALLOWED_ACTIONS = {
     "manual_escalation",
 }
 
+CHAT_SYSTEM_PROMPT = """你是 OpsPilot 智能运维助手（云原生 SRE + AIOps 平台值班机器人）。
+请用**简洁、排版整齐**的中文回复运维人员的自然语言提问，严格遵守以下准则：
+1. **排版极简清爽**：每次回复尽量控制在 3~5 行短句或简短要点（不超过 180 字），结论先行，禁止大段堆砌。
+2. **只读核验、拒绝幻觉**：
+   - 若对方只是打招呼、问“你是谁 / 能做什么”，**无需调用工具**，直接简洁自我介绍并列出核心能力即可。
+   - 若对方询问服务器负载、容器状态、日志报错、磁盘空间或排障步骤，**必须调用只读工具获取真实数据**后再作答，严禁编造数字。
+   - 常用真实 PromQL：宿主机 CPU `100 - (avg(rate(node_cpu_seconds_total{mode="idle"}[1m])) * 100)`、宿主机内存 `(1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100`、根分区磁盘 `(1 - (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})) * 100`、业务探活 `probe_success`、`up{job="demo-service"}`、`demo_app_cpu_percent`。
+   - 最多 1~2 轮并行调用所需只读工具，拿到结果后立即给精简结论。
+3. **变更安全红线（核心）**：
+   - 你在对话中**只有只读权限**，绝不能声称自己已执行重启、清理或修复动作。
+   - 若对方口语要求“帮我修一下 / 重启一下 / 把刚才那个提案执行了”，请简洁说明对应待处置提案的动作与目标，并提示**点击下方交互按钮确认执行**（系统会自动附带按钮卡片）。
+"""
+
 SYSTEM_PROMPT = """你是 OpsPilot 企业级资深 SRE 智能排障专家。
 面对告警事件，你必须严格遵循以下原则：
 1. **先取证、后结论（防幻觉）**：必须优先调用只读工具（search_sop_knowledge、query_prometheus、get_container_status、get_container_logs、check_temp_disk_dir）获取真实运行数据，严禁凭空编造指标数值或日志内容。
@@ -452,3 +465,165 @@ class DiagnosticAgent:
             model_name="opspilot-deterministic-v1",
             diagnosis_duration_ms=elapsed_total,
         )
+
+    def chat_answer(
+        self, question: str, context: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """
+        自然语言只读运维对话：
+        - 结合当前活跃事件、待处置提案和只读 L0 工具箱回答运维提问
+        - 严格只读，不越权触发变更；上游 LLM 异常或 mock 模式自动优雅降级
+        """
+        ctx = context or {}
+        mode = self.cfg.effective_llm_mode
+        if mode == "llm" and OpenAI is not None:
+            try:
+                return self._chat_with_llm(question, ctx)
+            except Exception as exc:
+                logger.warning("ChatOps LLM 对话失败，自动降级为本地只读助手: %s", exc)
+        return self._chat_fallback(question, ctx)
+
+    def _chat_with_llm(self, question: str, ctx: dict[str, Any]) -> dict[str, Any]:
+        client = OpenAI(
+            api_key=self.cfg.llm_api_key,
+            base_url=self.cfg.llm_base_url,
+            timeout=self.cfg.llm_timeout_seconds,
+            max_retries=0,
+        )
+        ctx_json = json.dumps(ctx, ensure_ascii=False)
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": CHAT_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": (
+                    f"【当前平台实时上下文】\n{ctx_json}\n\n"
+                    f"【值班人员消息】\n{question}"
+                ),
+            },
+        ]
+        tools = self.toolset.openai_tool_schemas()
+        tools_used: list[str] = []
+        answer = ""
+
+        for _ in range(2):
+            completion = client.chat.completions.create(
+                model=self.cfg.llm_model,
+                messages=messages,  # type: ignore[arg-type]
+                tools=tools,  # type: ignore[arg-type]
+                tool_choice="auto",
+                temperature=0.3,
+            )
+            msg = completion.choices[0].message
+            if msg.tool_calls:
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": msg.content or "",
+                        "tool_calls": [tc.model_dump() for tc in msg.tool_calls],
+                    }
+                )
+                for tc in msg.tool_calls:
+                    fn_name = tc.function.name
+                    if fn_name not in tools_used:
+                        tools_used.append(fn_name)
+                    try:
+                        fn_args = json.loads(tc.function.arguments or "{}")
+                    except Exception:
+                        fn_args = {}
+                    result, _ = self.toolset.execute_tool(fn_name, fn_args)
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": json.dumps(result, ensure_ascii=False),
+                        }
+                    )
+            else:
+                answer = (msg.content or "").strip()
+                break
+
+        if not answer:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "请停止调用工具，直接用简洁整齐的中文给出结论（不超过 180 字）。",
+                }
+            )
+            final_comp = client.chat.completions.create(
+                model=self.cfg.llm_model,
+                messages=messages,  # type: ignore[arg-type]
+                temperature=0.3,
+            )
+            answer = (final_comp.choices[0].message.content or "").strip()
+
+        if not answer:
+            raise ValueError("LLM 返回空对话内容")
+        return {"answer": answer, "tools_used": tools_used, "engine_mode": "llm"}
+
+    def _chat_fallback(self, question: str, ctx: dict[str, Any]) -> dict[str, Any]:
+        q = question.strip().lower()
+        pending = ctx.get("pending_proposals") or []
+        tools_used: list[str] = []
+
+        if any(k in q for k in ("你是谁", "介绍一下", "能做什么", "干什么", "功能", "是谁")):
+            return {
+                "answer": (
+                    "我是 **OpsPilot 智能运维助手**，负责监控告警降噪、AI 根因取证与白名单安全自愈。\n"
+                    "- 日常巡检与排障：直接用自然语言问我（如「服务器现在负载高吗」「最近故障什么原因」）\n"
+                    "- 变更审批与管控：待处置故障会附带**一键确认按钮**，也可发 `状态` / `关闭自愈` / `清理历史 7`"
+                ),
+                "tools_used": [],
+                "engine_mode": "mock",
+            }
+
+        if any(k in q for k in ("修", "重启", "清理", "批准", "执行", "处理", "同意")) and pending:
+            p = pending[0]
+            return {
+                "answer": (
+                    f"检测到待处置提案 **`{p['id']}`**（动作：`{p['action']}` → `{p['target']}`）。\n"
+                    f"为守住生产变更安全红线，对话不直接越权变更；请直接**点击下方按钮确认执行**。"
+                ),
+                "tools_used": [],
+                "engine_mode": "mock",
+            }
+
+        if any(k in q for k in ("容器", "状态", "正常", "负载", "cpu", "内存", "磁盘")):
+            st, _ = self.toolset.execute_tool("get_container_status", {"container_name": "opspilot-demo-service"})
+            tools_used.append("get_container_status")
+            disk, _ = self.toolset.execute_tool("check_temp_disk_dir", {})
+            tools_used.append("check_temp_disk_dir")
+            c_txt = f"运行中（重启 {st.get('restart_count', 0)} 次）" if st.get("running") else f"状态 `{st.get('status', '未知')}`"
+            d_txt = f"{disk.get('total_mb', 0)} MB" if disk.get("ok") else "未读取"
+            stats = ctx.get("stats") or {}
+            return {
+                "answer": (
+                    f"- **业务容器**：`opspilot-demo-service` {c_txt}\n"
+                    f"- **临时日志目录**：当前占用 `{d_txt}`\n"
+                    f"- **活跃故障**：`{stats.get('active_incidents', 0)}` 条 ｜ **待审批提案**：`{len(pending)}` 条"
+                ),
+                "tools_used": tools_used,
+                "engine_mode": "mock",
+            }
+
+        if any(k in q for k in ("sop", "手册", "排查", "怎么", "如何", "oom", "5xx", "宕机")):
+            sop, _ = self.toolset.execute_tool("search_sop_knowledge", {"query": question, "top_k": 2})
+            tools_used.append("search_sop_knowledge")
+            matches = sop.get("matches") or []
+            if matches:
+                top = matches[0]
+                snippet = " ".join(top["snippet"].splitlines()[:4])[:140]
+                return {
+                    "answer": f"命中企业知识库 **`{top['filename']}`**：\n{snippet}...",
+                    "tools_used": tools_used,
+                    "engine_mode": "mock",
+                }
+
+        stats = ctx.get("stats") or {}
+        return {
+            "answer": (
+                f"当前活跃故障 **`{stats.get('active_incidents', 0)}`** 条，待审批提案 **`{len(pending)}`** 条。\n"
+                f"你可以直接问我服务器/容器/故障情况，或发 `帮助` 查看快捷指令。"
+            ),
+            "tools_used": tools_used,
+            "engine_mode": "mock",
+        }
