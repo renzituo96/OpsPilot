@@ -4,34 +4,51 @@
   "tags": ["opspilot", "prometheus", "infra", "sre"],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "5s",
   "time": { "from": "now-30m", "to": "now" },
   "panels": [
     {
       "id": 1,
-      "type": "stat",
-      "title": "demo-service 在线状态",
+      "type": "gauge",
+      "title": "黑盒探活在线率 (Blackbox)",
       "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "up{job=\"demo-service\"}", "refId": "A", "instant": true }
+        { "expr": "avg(probe_success) * 100", "refId": "A", "instant": true }
       ],
       "fieldConfig": {
         "defaults": {
-          "mappings": [
-            {
-              "type": "value",
-              "options": {
-                "1": { "text": "UP", "color": "green" },
-                "0": { "text": "DOWN", "color": "red" }
-              }
-            }
-          ],
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
           "thresholds": {
             "mode": "absolute",
             "steps": [
               { "color": "red", "value": null },
+              { "color": "orange", "value": 80 },
+              { "color": "green", "value": 100 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "运行中 Docker 容器数",
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "count(container_last_seen{name!=\"\"})", "refId": "A", "instant": true }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null },
               { "color": "green", "value": 1 }
             ]
           }
@@ -40,80 +57,28 @@
       },
       "options": {
         "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
-        "colorMode": "background",
+        "colorMode": "value",
         "graphMode": "none"
       }
     },
     {
-      "id": 2,
-      "type": "gauge",
-      "title": "业务容器 CPU 使用率",
-      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [
-        { "expr": "demo_app_cpu_percent", "refId": "A", "instant": true }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "percent",
-          "min": 0,
-          "max": 100,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              { "color": "green", "value": null },
-              { "color": "orange", "value": 60 },
-              { "color": "red", "value": 75 }
-            ]
-          }
-        },
-        "overrides": []
-      }
-    },
-    {
       "id": 3,
-      "type": "gauge",
-      "title": "业务容器内存占比 (192MB 限额)",
+      "type": "stat",
+      "title": "业务平均探活延迟",
       "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "demo_app_memory_usage_ratio * 100", "refId": "A", "instant": true }
+        { "expr": "avg(probe_duration_seconds)", "refId": "A", "instant": true }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percent",
-          "min": 0,
-          "max": 100,
+          "unit": "s",
           "thresholds": {
             "mode": "absolute",
             "steps": [
               { "color": "green", "value": null },
-              { "color": "orange", "value": 55 },
-              { "color": "red", "value": 70 }
-            ]
-          }
-        },
-        "overrides": []
-      }
-    },
-    {
-      "id": 4,
-      "type": "stat",
-      "title": "业务隔离日志目录占用",
-      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [
-        { "expr": "demo_temp_disk_usage_bytes", "refId": "A", "instant": true }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "bytes",
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              { "color": "green", "value": null },
-              { "color": "orange", "value": 52428800 },
-              { "color": "red", "value": 83886080 }
+              { "color": "orange", "value": 0.5 },
+              { "color": "red", "value": 2 }
             ]
           }
         },
@@ -126,14 +91,44 @@
       }
     },
     {
-      "id": 5,
+      "id": 4,
       "type": "gauge",
       "title": "宿主机 CPU 使用率",
-      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
           "expr": "100 - (avg(rate(node_cpu_seconds_total{mode=\"idle\"}[1m])) * 100)",
+          "refId": "A",
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 70 },
+              { "color": "red", "value": 85 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "type": "gauge",
+      "title": "宿主机内存使用率",
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "(1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100",
           "refId": "A",
           "instant": true
         }
@@ -188,40 +183,14 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "demo-service HTTP QPS（按状态码分组）",
+      "title": "各接入业务外部探活延迟 (Blackbox)",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
-          "expr": "sum by (status) (rate(demo_http_requests_total[1m]))",
-          "legendFormat": "HTTP {{status}}",
+          "expr": "probe_duration_seconds",
+          "legendFormat": "{{service}} ({{instance}})",
           "refId": "A"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "reqps",
-          "custom": { "lineWidth": 2, "fillOpacity": 18 }
-        },
-        "overrides": []
-      }
-    },
-    {
-      "id": 8,
-      "type": "timeseries",
-      "title": "demo-service 接口响应延迟 (P95 / P50)",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [
-        {
-          "expr": "histogram_quantile(0.95, sum(rate(demo_http_request_duration_seconds_bucket[5m])) by (le))",
-          "legendFormat": "P95 延迟",
-          "refId": "A"
-        },
-        {
-          "expr": "histogram_quantile(0.50, sum(rate(demo_http_request_duration_seconds_bucket[5m])) by (le))",
-          "legendFormat": "P50 延迟",
-          "refId": "B"
         }
       ],
       "fieldConfig": {
@@ -233,21 +202,43 @@
       }
     },
     {
-      "id": 9,
+      "id": 8,
       "type": "timeseries",
-      "title": "demo-service 容器 CPU 与内存水位趋势",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "title": "宿主机各容器 CPU 使用率趋势 (cAdvisor)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "demo_app_cpu_percent", "legendFormat": "CPU 使用率 (%)", "refId": "A" },
-        { "expr": "demo_app_memory_usage_ratio * 100", "legendFormat": "内存占比 (%)", "refId": "B" }
+        {
+          "expr": "rate(container_cpu_usage_seconds_total{name!=\"\"}[1m]) * 100",
+          "legendFormat": "{{name}}",
+          "refId": "A"
+        }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "percent",
-          "min": 0,
-          "max": 100,
-          "custom": { "lineWidth": 2, "fillOpacity": 15 }
+          "custom": { "lineWidth": 2, "fillOpacity": 12 }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "宿主机各容器内存占用趋势 (cAdvisor)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "container_memory_working_set_bytes{name!=\"\"}",
+          "legendFormat": "{{name}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": { "lineWidth": 2, "fillOpacity": 12 }
         },
         "overrides": []
       }

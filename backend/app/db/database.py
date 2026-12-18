@@ -71,7 +71,6 @@ class Database:
                     execution_output TEXT,
                     post_check_status TEXT,
                     post_check_detail TEXT,
-                    baseline_disk_mb REAL,
                     created_at REAL NOT NULL,
                     executed_at REAL
                 );
@@ -101,13 +100,6 @@ class Database:
                     ON remediation_proposals(target, action, executed_at);
                 """
             )
-            # 兼容存量 SQLite 数据库的平滑列迁移
-            cols = {
-                r[1]
-                for r in conn.execute("PRAGMA table_info(remediation_proposals)").fetchall()
-            }
-            if "baseline_disk_mb" not in cols:
-                conn.execute("ALTER TABLE remediation_proposals ADD COLUMN baseline_disk_mb REAL")
 
     @staticmethod
     def _row_to_incident(row: sqlite3.Row) -> dict[str, Any]:
@@ -330,9 +322,9 @@ class Database:
                 INSERT INTO remediation_proposals (
                     id, incident_id, action, target, risk_level, reason,
                     command_preview, status, approved_by, execution_output,
-                    post_check_status, post_check_detail, baseline_disk_mb,
+                    post_check_status, post_check_detail,
                     created_at, executed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     data["id"],
@@ -347,7 +339,6 @@ class Database:
                     data.get("execution_output"),
                     data.get("post_check_status"),
                     data.get("post_check_detail"),
-                    data.get("baseline_disk_mb"),
                     data["created_at"],
                     data.get("executed_at"),
                 ),

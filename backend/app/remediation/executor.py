@@ -4,10 +4,7 @@ import threading
 import time
 import uuid
 from datetime import datetime
-from pathlib import Path
 from typing import Any
-
-import httpx
 
 from app.config import Settings
 from app.core.metrics import OPSPILOT_REMEDIATIONS_TOTAL
@@ -39,18 +36,9 @@ def _parse_docker_timestamp(iso_str: str | None) -> float:
     except Exception:
         return 0.0
 
-# 严格预定义的安全动作白名单元数据（绝不允许执行任意 Shell 字符串）
+
+# 严格预定义的安全动作白名单元数据（绝不允许大模型自由拼接 Shell 字符串）
 ACTION_METADATA: dict[str, dict[str, str]] = {
-    "clean_temp_logs": {
-        "default_risk": "L1",
-        "label": "清理业务隔离临时日志目录",
-        "preview_tpl": "安全删除隔离目录 {target} 下的 *.log / *.tmp 临时归档文件",
-    },
-    "reset_demo_chaos": {
-        "default_risk": "L1",
-        "label": "重置演示业务内部异常注入态",
-        "preview_tpl": "POST {demo_url}/internal/chaos/reset（释放演练态 CPU/内存/5xx）",
-    },
     "restart_container": {
         "default_risk": "L2",
         "label": "优雅重启托管白名单容器",
@@ -59,17 +47,17 @@ ACTION_METADATA: dict[str, dict[str, str]] = {
     "manual_escalation": {
         "default_risk": "L2",
         "label": "转交值班 SRE 人工介入处理",
-        "preview_tpl": "高风险或宿主机层面故障，不执行自动变更，转交人工按 SOP 处理",
+        "preview_tpl": "宿主机、磁盘或有状态服务等高危场景，不执行自动变更，转交人工按 SOP 排查处理",
     },
 }
 
 
 class RemediationEngine:
     """
-    三级权限安全自愈引擎（Human-in-the-Loop）：
-    - L0 只读诊断：由 Agent 自动完成
-    - L1 低风险可逆动作：白名单保护 + 冷却熔断，可配置开启自动自愈或走人工确认
-    - L2 高风险变更：严格要求人工审批后按白名单执行，或转人工手动处理
+    安全自愈与复检引擎（Human-in-the-Loop）：
+    - L0 只读诊断：由 AI Agent 自动调用只读工具完成
+    - restart_container：严格校验 MANAGED_CONTAINERS 白名单 + 冷却期 + 每小时熔断上限，支持自动自愈或飞书卡片一键审批
+    - manual_escalation：宿主机、磁盘、数据库等高风险场景永不自动变更，始终转人工处理
     """
 
     def __init__(self, db: Database, cfg: Settings):
@@ -98,16 +86,9 @@ class RemediationEngine:
         meta = ACTION_METADATA[action]
         risk_level = meta["default_risk"]
         target = report.recommended_target or incident.get("container") or incident["service"]
-        if action == "clean_temp_logs":
-            target = str(self.cfg.chaos_disk_dir)
-
-        preview = meta["preview_tpl"].format(
-            target=target,
-            demo_url=self.cfg.demo_service_url,
-        )
+        preview = meta["preview_tpl"].format(target=target)
 
         rem_id = f"REM-{time.strftime('%m%d%H%M')}-{uuid.uuid4().hex[:4].upper()}"
-        baseline_disk_mb = self._get_chaos_disk_mb() if action == "clean_temp_logs" else None
         proposal = self.db.create_remediation(
             {
                 "id": rem_id,
@@ -118,7 +99,6 @@ class RemediationEngine:
                 "reason": report.action_reason or report.summary,
                 "command_preview": preview,
                 "status": "pending_approval",
-                "baseline_disk_mb": baseline_disk_mb,
                 "created_at": time.time(),
             }
         )
@@ -129,20 +109,19 @@ class RemediationEngine:
             detail=f"生成修复提案 {rem_id}：动作={action}，目标={target}，风险等级={risk_level}",
         )
 
-        # 判断是否满足 AI 自动自愈策略（宿主机/有状态 manual_escalation 永不自动执行；
-        # 容器重启额外强校验 target 必须在 MANAGED_CONTAINERS 托管白名单内，且执行时受冷却与熔断保护）
+        # 仅当目标容器明确位于 MANAGED_CONTAINERS 托管白名单内且开启自愈时自动执行，受冷却与熔断护栏保护
         should_auto = (
-            action != "manual_escalation"
+            action == "restart_container"
             and self.cfg.auto_remediate_l1
             and action in self.cfg.l1_auto_actions
-            and (action != "restart_container" or target in self.cfg.managed_containers)
+            and target in self.cfg.managed_containers
         )
         if should_auto:
-            logger.info("AI 自动自愈策略命中，自动执行白名单提案 %s (%s -> %s)", rem_id, action, target)
+            logger.info("白名单自愈策略命中，自动重启托管容器 %s (%s)", target, rem_id)
             return self.approve_and_execute(
                 proposal_id=rem_id,
                 operator="auto-l1-policy",
-                comment="命中白名单 AI 自动自愈策略（受白名单/冷却/熔断护栏保护）",
+                comment="命中白名单容器自动自愈策略（受白名单/冷却/熔断护栏保护）",
                 is_auto=True,
             )
 
@@ -152,7 +131,7 @@ class RemediationEngine:
     def _check_guardrails(self, action: str, target: str) -> str | None:
         """
         安全护栏校验：
-        1. 容器白名单校验（重启容器仅允许操作 MANAGED_CONTAINERS 列表内的容器）
+        1. 动作白名单与容器白名单强校验（仅允许重启 MANAGED_CONTAINERS 列表内的容器）
         2. 冷却期校验（防止短时间重复重启）
         3. 每小时熔断上限校验（防止死循环雪崩）
         """
@@ -162,6 +141,7 @@ class RemediationEngine:
         if action == "restart_container" and target not in self.cfg.managed_containers:
             return (
                 f"容器 `{target}` 不在托管白名单 {self.cfg.managed_containers} 内，安全护栏已拦截！"
+                f"如需纳管无状态容器，请先将其加入 `.env` 的 `MANAGED_CONTAINERS`。"
             )
 
         now = time.time()
@@ -202,7 +182,7 @@ class RemediationEngine:
         action = proposal["action"]
         if expected_action and expected_action != action:
             raise ValueError(
-                f"防呆校验失败：提案 {proposal_id} 对应动作为 `{action}`，与你输入的 `{expected_action}` 不一致，已拒绝执行！"
+                f"防呆校验失败：提案 {proposal_id} 对应动作为 `{action}`，与输入的 `{expected_action}` 不一致，已拒绝执行！"
             )
         target = proposal["target"]
         inc_id = proposal["incident_id"]
@@ -229,7 +209,6 @@ class RemediationEngine:
             ).inc()
             return updated  # type: ignore[return-value]
 
-        # 护栏校验
         guard_err = self._check_guardrails(action, target)
         if guard_err:
             updated = self.db.update_remediation(
@@ -250,7 +229,7 @@ class RemediationEngine:
             ).inc()
             return updated  # type: ignore[return-value]
 
-        # 先将提案置为 executing 锁定状态，避免 5 秒后台巡检器在复检等待期间并发抢先核销
+        # 先锁定为 executing 状态，防止 5 秒后台巡检器在复检等待期间并发抢先核销
         self.db.update_remediation(proposal_id, status="executing", approved_by=operator)
         self.db.update_incident(inc_id, status="remediating")
         self.db.add_audit_log(
@@ -260,7 +239,6 @@ class RemediationEngine:
             detail=f"{'自动' if is_auto else '人工'}批准执行提案 {proposal_id}（{action} -> {target}）。备注：{comment or '无'}",
         )
 
-        # 执行白名单安全动作
         ok, output = self._run_whitelisted_action(action, target)
         exec_ts = time.time()
 
@@ -286,7 +264,6 @@ class RemediationEngine:
             ).inc()
             return updated  # type: ignore[return-value]
 
-        # 执行恢复复检（Post-Check）
         post_ok, post_detail = self._post_check(action, target=target)
         updated = self.db.update_remediation(
             proposal_id,
@@ -307,7 +284,6 @@ class RemediationEngine:
             action=action, risk_level=risk_level, status="succeeded"
         ).inc()
 
-        # 复检通过则自动闭环并计算 MTTR
         if post_ok:
             inc = self.db.get_incident(inc_id)
             if inc and inc["status"] != "resolved":
@@ -355,41 +331,6 @@ class RemediationEngine:
         return updated  # type: ignore[return-value]
 
     def _run_whitelisted_action(self, action: str, target: str) -> tuple[bool, str]:
-        if action == "clean_temp_logs":
-            base_dir = Path(self.cfg.chaos_disk_dir).resolve()
-            if not base_dir.exists():
-                return True, f"目录 {base_dir} 不存在，无需清理（释放 0.0 MB）。"
-            removed_files: list[str] = []
-            freed_bytes = 0
-            for item in list(base_dir.rglob("*")):
-                resolved = item.resolve()
-                # 严防路径穿越：必须在隔离目录边界内部且仅清理 .log / .tmp
-                if not str(resolved).startswith(str(base_dir)):
-                    continue
-                if resolved.is_file() and resolved.suffix.lower() in (".log", ".tmp"):
-                    try:
-                        sz = resolved.stat().st_size
-                        resolved.unlink()
-                        removed_files.append(resolved.name)
-                        freed_bytes += sz
-                    except OSError as exc:
-                        logger.warning("删除临时日志失败 %s: %s", resolved, exc)
-            freed_mb = round(freed_bytes / (1024 * 1024), 2)
-            return (
-                True,
-                f"已安全清理 {len(removed_files)} 个临时日志文件（{', '.join(removed_files[:5]) or '无'}），共释放磁盘 {freed_mb} MB。",
-            )
-
-        if action == "reset_demo_chaos":
-            url = f"{self.cfg.demo_service_url}/internal/chaos/reset"
-            try:
-                with httpx.Client(timeout=8.0) as client:
-                    resp = client.post(url)
-                    resp.raise_for_status()
-                return True, f"已调用 {url} 清空演示服务故障注入态，返回 HTTP {resp.status_code}。"
-            except Exception as exc:
-                return False, f"调用 {url} 失败: {exc}"
-
         if action == "restart_container":
             client = self._get_docker()
             if client is None:
@@ -400,43 +341,23 @@ class RemediationEngine:
                 if container.status == "running":
                     container.restart(timeout=10)
                     return True, f"已通过 Docker API 优雅重启白名单容器 `{target}`。"
-                else:
-                    container.start()
-                    return True, f"检测到容器 `{target}` 原状态为 {container.status}，已执行拉起启动。"
+                container.start()
+                return True, f"检测到容器 `{target}` 原状态为 {container.status}，已执行拉起启动。"
             except Exception as exc:
                 return False, f"重启容器 `{target}` 失败: {exc}"
 
         return False, f"不支持的动作类型: {action}"
 
-    def _get_chaos_disk_mb(self) -> float:
-        base_dir = Path(self.cfg.chaos_disk_dir)
-        total_bytes = 0
-        if base_dir.exists():
-            for item in base_dir.rglob("*"):
-                if item.is_file():
-                    try:
-                        total_bytes += item.stat().st_size
-                    except OSError:
-                        pass
-        return round(total_bytes / (1024 * 1024), 2)
-
     def _post_check(
         self, action: str, target: str = "", skip_delay: bool = False
     ) -> tuple[bool, str]:
-        if action == "clean_temp_logs":
-            total_mb = self._get_chaos_disk_mb()
-            if total_mb < 10.0:
-                return True, f"复检通过：隔离日志目录当前占用仅 {total_mb} MB（< 10MB 安全线）。"
-            return False, f"复检未通过：隔离目录仍占用 {total_mb} MB，请人工检查非 .log/.tmp 大文件。"
-
-        # 容器重启或故障重置后等待服务就绪
+        """通用零代码侵入健康复检：通过 Docker API 核验容器运行态、非 OOMKilled 且 Healthcheck 非 unhealthy。"""
         if not skip_delay:
             delay = max(0, min(self.cfg.post_check_delay_seconds, 12))
             if delay > 0:
                 time.sleep(delay)
 
-        # 通用零侵入复检：对于任意自定义业务容器（非内置 demo-service），直接通过 Docker API 核验运行态与健康状态
-        if action == "restart_container" and target and target != "opspilot-demo-service":
+        if action == "restart_container" and target:
             client = self._get_docker()
             if client is None:
                 return False, f"复检失败：Docker Socket 不可用，无法核验容器 `{target}` 状态。"
@@ -451,7 +372,7 @@ class RemediationEngine:
                     health_hint = f"，Docker Health={health_status}" if health_status else ""
                     return (
                         True,
-                        f"复检通过：自定义业务容器 `{target}` 已恢复 running 状态（OOMKilled=false{health_hint}）。",
+                        f"复检通过：容器 `{target}` 已恢复 running 状态（OOMKilled=false{health_hint}）。",
                     )
                 return (
                     False,
@@ -460,15 +381,7 @@ class RemediationEngine:
             except Exception as exc:
                 return False, f"复检获取容器 `{target}` 状态失败: {exc}"
 
-        health_url = f"{self.cfg.demo_service_url}/health"
-        try:
-            with httpx.Client(timeout=5.0) as client:
-                resp = client.get(health_url)
-                if resp.status_code == 200:
-                    return True, f"复检通过：探活 {health_url} 返回 HTTP 200 OK，业务已恢复正常。"
-                return False, f"复检异常：{health_url} 返回 HTTP {resp.status_code}。"
-        except Exception as exc:
-            return False, f"复检暂未连通 {health_url}: {exc}"
+        return False, f"无法对目标 `{target}` 执行自动复检，请人工核实业务状态。"
 
     def verify_proposal(
         self,
@@ -477,10 +390,7 @@ class RemediationEngine:
         reason: str = "",
         skip_delay: bool = True,
     ) -> tuple[bool, dict[str, Any]]:
-        """
-        对运维人员亲手通过原生命令修复后的提案执行只读健康复检（Post-Check）：
-        复检通过后自动核销提案、记录审计日志、刷新指标并闭环计算 MTTR。
-        """
+        """对运维人员亲手执行原生重启命令后的提案进行只读健康复检并自动核销闭环。"""
         proposal = self.db.get_remediation(proposal_id)
         if not proposal:
             raise ValueError(f"未找到修复提案: {proposal_id}")
@@ -538,7 +448,8 @@ class RemediationEngine:
     def reconcile_pending_proposals(self) -> list[str]:
         """
         后台状态自动巡检核销器（Auto-Verify Reconciler）：
-        周期检测待处理提案的因果恢复信号，感知运维人员亲手执行原生命令后自动核销闭环，杜绝误判。
+        周期检测待处理容器重启提案的严格因果恢复信号（容器 running 且启动时间晚于故障时间），
+        感知运维人员亲手执行 `docker restart` 后自动复检核销闭环，杜绝误判与并发竞态。
         """
         if not self._reconcile_lock.acquire(blocking=False):
             return []
@@ -552,24 +463,7 @@ class RemediationEngine:
                 if not inc or inc["status"] in ("resolved", "remediating"):
                     continue
 
-                if action == "clean_temp_logs":
-                    cur_mb = self._get_chaos_disk_mb()
-                    baseline = proposal.get("baseline_disk_mb")
-                    if cur_mb >= 10.0:
-                        if baseline is None or baseline < 10.0:
-                            self.db.update_remediation(rem_id, baseline_disk_mb=cur_mb)
-                        continue
-                    if baseline is not None and baseline >= 10.0:
-                        ok, _ = self.verify_proposal(
-                            rem_id,
-                            operator="auto-verify-reconciler",
-                            reason=f"自动感知原生清理命令已生效（隔离日志目录由 {baseline:.1f} MB 降至 {cur_mb:.2f} MB）",
-                            skip_delay=True,
-                        )
-                        if ok:
-                            verified_ids.append(rem_id)
-
-                elif action == "restart_container":
+                if action == "restart_container" and target:
                     client = self._get_docker()
                     if client is None:
                         continue
@@ -582,33 +476,11 @@ class RemediationEngine:
                     except Exception:
                         continue
 
-                    # 严格因果判定：容器必须处于运行态，且重启/启动时间晚于故障创建时间
                     if running and started_ts > inc["created_at"]:
                         ok, _ = self.verify_proposal(
                             rem_id,
                             operator="auto-verify-reconciler",
                             reason=f"自动感知容器 `{target}` 已通过原生命令重启并恢复运行（启动时间 {datetime.fromtimestamp(started_ts).strftime('%H:%M:%S')}）",
-                            skip_delay=True,
-                        )
-                        if ok:
-                            verified_ids.append(rem_id)
-
-                elif action == "reset_demo_chaos":
-                    try:
-                        with httpx.Client(timeout=3.0) as http_cli:
-                            resp = http_cli.get(f"{self.cfg.demo_service_url}/health")
-                            if resp.status_code != 200:
-                                continue
-                            body = resp.json()
-                    except Exception:
-                        continue
-
-                    last_reset_at = float(body.get("last_reset_at") or 0.0)
-                    if last_reset_at > inc["created_at"]:
-                        ok, _ = self.verify_proposal(
-                            rem_id,
-                            operator="auto-verify-reconciler",
-                            reason="自动感知演示服务已通过原生命令重置内部故障注入态",
                             skip_delay=True,
                         )
                         if ok:

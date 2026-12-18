@@ -22,7 +22,7 @@ def tokenize_mixed(text: str) -> list[str]:
     ascii_words = re.findall(r"[a-z0-9][a-z0-9_\-\.]{1,}", text_low)
     for w in ascii_words:
         tokens.append(w)
-        # 同时拆分子词（如 demo_service_high_cpu -> demo, service, high, cpu）
+        # 同时拆分子词（如 container_high_cpu -> container, high, cpu）
         parts = [p for p in re.split(r"[_\-\.]", w) if len(p) >= 2]
         if len(parts) > 1:
             tokens.extend(parts)

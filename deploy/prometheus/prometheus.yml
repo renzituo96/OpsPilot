@@ -16,15 +16,6 @@ scrape_configs:
     static_configs:
       - targets: ["localhost:9090"]
 
-  - job_name: "demo-service"
-    metrics_path: /metrics
-    static_configs:
-      - targets: ["demo-service:8001"]
-        labels:
-          service: "demo-service"
-          container: "opspilot-demo-service"
-          env: "production"
-
   - job_name: "opspilot-backend"
     metrics_path: /metrics
     static_configs:
@@ -43,18 +34,26 @@ scrape_configs:
     static_configs:
       - targets: ["cadvisor:8080"]
 
-  # 零代码侵入外部黑盒探活示例（接入自定义业务时直接追加目标 URL 或新增 job 即可）
+  # 零代码侵入外部黑盒探活（默认探测 OpsPilot 自身健康接口作为开箱示例；
+  # 接入自有业务时直接新增一组 static_configs 填写业务 URL、service 与 container 即可）
   - job_name: "blackbox-http"
     metrics_path: /probe
     params:
       module: [http_2xx]
     static_configs:
       - targets:
-          - "http://demo-service:8001/health"
+          - "http://opspilot-backend:8000/health"
         labels:
-          service: "demo-service"
-          container: "opspilot-demo-service"
+          service: "opspilot-backend"
+          container: "opspilot-backend"
           env: "production"
+      # 接入自定义业务示例（取消注释并修改为你的业务地址与容器名，再 POST /-/reload 热加载）：
+      # - targets:
+      #     - "http://my-web-app:8080/health"
+      #   labels:
+      #     service: "my-web-app"
+      #     container: "my-web-app"
+      #     env: "production"
     relabel_configs:
       - source_labels: [__address__]
         target_label: __param_target

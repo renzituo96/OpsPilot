@@ -87,7 +87,7 @@ def build_proposal_action_buttons(proposal: dict[str, Any] | None) -> list[dict[
 def build_toggle_auto_buttons(enabled: bool) -> list[dict[str, Any]]:
     """为自然语言触发的自动自愈开关变更生成确认/取消交互按钮。"""
     desc = (
-        "开启后，白名单内的低风险清理与托管容器恢复将由 AI 自动执行并复检。"
+        "开启后，托管白名单（MANAGED_CONTAINERS）内的无状态业务容器异常将由 AI 自动重启并复检。"
         if enabled
         else "关闭后，后续故障将仅推送诊断方案与审批按钮，等待人工点击确认后再执行。"
     )

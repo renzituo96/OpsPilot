@@ -108,10 +108,10 @@ zgrep -i "Timeout" /var/log/nginx/error.log.*.gz | tail -n 50
 
 ```bash
 # 查看容器最近 200 行并带时间戳
-docker logs --tail 200 -t opspilot-demo-service
+docker logs --tail 200 -t my-web-app
 
 # 查看最近 15 分钟内包含 ERROR/WARN/500 的日志
-docker logs --since 15m opspilot-demo-service 2>&1 | grep -iE "error|warn|exception|500|timeout"
+docker logs --since 15m my-web-app 2>&1 | grep -iE "error|warn|exception|500|timeout"
 
 # 实时追踪容器标准输出
 docker logs -f --tail 50 opspilot-backend
@@ -134,8 +134,8 @@ truncate -s 0 /var/lib/docker/containers/<容器ID>/<容器ID>-json.log
 : > /path/to/running_app.log
 
 # 2. 对于已经归档不再写入的历史旧日志（如 7 天前的 .log / .gz）：先预览再删除
-find /opt/opspilot/data/chaos_disk -type f \( -name "*.log" -o -name "*.tmp" \) -mtime +7 -ls
-find /opt/opspilot/data/chaos_disk -type f \( -name "*.log" -o -name "*.tmp" \) -mtime +7 -delete
+find /var/log/my-app -type f \( -name "*.log" -o -name "*.gz" \) -mtime +7 -ls
+find /var/log/my-app -type f \( -name "*.log" -o -name "*.gz" \) -mtime +7 -delete
 
 # 3. 如果不小心误用了 rm -f 导致空间没释放，用 lsof 揪出「已删除但仍占空间」的进程：
 lsof +L1 | grep -i deleted
@@ -299,7 +299,7 @@ lsof +L1 | grep -i deleted | sort -k7 -rn | head -n 20
 
 **第二步：用 `curl` 原生命令分段测耗时（一眼看出慢在哪一跳）**
 ```bash
-curl -o /dev/null -s -w "DNS:%{time_namelookup}s | TCP:%{time_connect}s | TTFB(后端处理):%{time_starttransfer}s | Total:%{time_total}s | Code:%{http_code}\n" http://127.0.0.1:8001/api/orders
+curl -o /dev/null -s -w "DNS:%{time_namelookup}s | TCP:%{time_connect}s | TTFB(后端处理):%{time_starttransfer}s | Total:%{time_total}s | Code:%{http_code}\n" http://127.0.0.1:8080/health
 # 如果 TCP 仅 0.001s，但 TTFB 高达 3.5s -> 100% 是后端代码或数据库慢，不是网络问题！
 ```
 
@@ -347,7 +347,7 @@ docker logs --tail 100 <容器名>
 **第三步：查端口冲突、挂载权限与健康检查**
 ```bash
 # 查目标端口是否被宿主机其他进程占用
-ss -tulnp | grep :8001
+ss -tulnp | grep :8080
 
 # 查挂载卷权限、环境变量是否配置正确
 docker inspect <容器名> --format '{{json .Mounts}}' | python3 -m json.tool
@@ -358,7 +358,7 @@ docker inspect <容器名> --format '{{json .Mounts}}' | python3 -m json.tool
 # 修复配置或确认仅偶发退出后拉起容器
 docker restart <容器名>
 # 必须做健康复检（不要重启完就不管！）
-sleep 5 && docker ps --filter name=<容器名> && curl -fsSI http://127.0.0.1:8001/health
+sleep 5 && docker ps --filter name=<容器名> && curl -fsSI http://127.0.0.1:8080/health
 ```
 
 ---
@@ -387,7 +387,7 @@ iptables -L -n --line-numbers | head -n 40
 docker network inspect opspilot_opspilot-net --format '{{range .Containers}}{{.Name}}={{.IPv4Address}} {{end}}'
 
 # 6. 终极核武器：抓包看数据包到底发出去没有、对方回没回 SYN-ACK 或 RST
-tcpdump -i any -nn port 8001 -c 20
+tcpdump -i any -nn port 8080 -c 20
 ```
 
 ---
@@ -397,7 +397,7 @@ tcpdump -i any -nn port 8001 -c 20
 不要把 AI 当“替你干活的黑盒”，而要把它当成**24 小时陪你对答案的资深 SRE 导师**：
 
 1. **先关闭自动自愈**：在飞书群发 `关闭自愈`（或说「帮我关闭自愈功能」点确认按钮），让平台只报警取证，不动手修复。
-2. **盲测故障演练**：随机跑一个演练脚本（如 `bash /opt/opspilot/scripts/chaos/03_http_5xx_storm.sh` 或 `04_disk_pressure.sh`）。
+2. **实战演练（在测试容器上模拟）**：例如在自己的测试业务容器上模拟停服（`docker stop <测试容器>`）或压测触发告警。
 3. **先脱离 AI 自己查 5 分钟**：只看飞书告警标题，**先不看 AI 根因结论**，直接 SSH 登录服务器，按本手册的原生命令（`docker stats`、`docker logs`、`curl`、`df -h`、`ss`）自己一步步查出根因并写下你的修复命令。
 4. **再对照 AI 证据链复盘**：点开飞书卡片或发 `详情 <事件ID>`，对比 AI 调用了哪些工具、查了哪条 PromQL、命中了哪篇 SOP，看看自己的排查路径漏了哪一步、慢在哪里。
 5. **亲手执行原生命令验收**：在服务器敲下你自己的原生修复命令（如 `rm` / `truncate` / `docker restart`），观察 OpsPilot 后台的 `Auto-Verify Reconciler` 在 5~10 秒内自动核销闭环并回传 MTTR！

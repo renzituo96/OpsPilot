@@ -1,7 +1,6 @@
 import json
 import re
 import time
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -28,7 +27,7 @@ def redact_sensitive(text: str) -> str:
 class InvestigationToolset:
     """
     L0 严格只读取证工具集（防幻觉核心）：
-    所有工具仅读取监控指标、容器元数据、日志、隔离目录和 SOP 知识库，绝不执行任何写操作。
+    仅读取 Prometheus 监控指标、Docker 容器状态、脱敏容器日志与企业 SOP 知识库，绝不执行任何写操作。
     """
 
     def __init__(self, cfg: Settings, kb: SOPKnowledgeBase):
@@ -134,9 +133,10 @@ class InvestigationToolset:
             redacted = redact_sensitive(text)
             lines = [ln for ln in redacted.splitlines() if ln.strip()]
             error_lines = [
-                ln for ln in lines if any(k in ln.upper() for k in ("ERROR", "WARN", "EXCEPTION", "OOM", "TIMEOUT"))
+                ln
+                for ln in lines
+                if any(k in ln.upper() for k in ("ERROR", "WARN", "EXCEPTION", "OOM", "TIMEOUT"))
             ]
-            # 截断以控制 LLM Token 消耗
             excerpt = "\n".join(lines[-30:])[:2200]
             return {
                 "ok": True,
@@ -152,36 +152,6 @@ class InvestigationToolset:
                 "container": container_name,
                 "error": f"拉取容器日志失败: {exc}",
             }
-
-    def check_temp_disk_dir(self) -> dict[str, Any]:
-        """只读检查隔离临时日志目录大小及 Top 大文件。"""
-        target_dir = Path(self.cfg.chaos_disk_dir)
-        if not target_dir.exists():
-            return {
-                "ok": True,
-                "directory": str(target_dir),
-                "total_mb": 0.0,
-                "file_count": 0,
-                "top_files": [],
-            }
-        files = []
-        total_bytes = 0
-        for item in target_dir.rglob("*"):
-            if item.is_file():
-                try:
-                    sz = item.stat().st_size
-                    total_bytes += sz
-                    files.append({"name": item.name, "size_mb": round(sz / (1024 * 1024), 2)})
-                except OSError:
-                    pass
-        files.sort(key=lambda x: x["size_mb"], reverse=True)
-        return {
-            "ok": True,
-            "directory": str(target_dir),
-            "total_mb": round(total_bytes / (1024 * 1024), 2),
-            "file_count": len(files),
-            "top_files": files[:10],
-        }
 
     def search_sop_knowledge(self, query: str, top_k: int = 2) -> dict[str, Any]:
         """检索企业 SOP-as-Code 知识库，匹配历史排障手册。"""
@@ -208,16 +178,12 @@ class InvestigationToolset:
         if tool_name == "query_prometheus":
             res = self.query_prometheus(str(arguments.get("promql", "up")))
         elif tool_name == "get_container_status":
-            res = self.get_container_status(
-                str(arguments.get("container_name", "opspilot-demo-service"))
-            )
+            res = self.get_container_status(str(arguments.get("container_name", "")))
         elif tool_name == "get_container_logs":
             res = self.get_container_logs(
-                str(arguments.get("container_name", "opspilot-demo-service")),
+                str(arguments.get("container_name", "")),
                 int(arguments.get("tail", 40)),
             )
-        elif tool_name == "check_temp_disk_dir":
-            res = self.check_temp_disk_dir()
         elif tool_name == "search_sop_knowledge":
             res = self.search_sop_knowledge(
                 str(arguments.get("query", "")),
@@ -230,7 +196,7 @@ class InvestigationToolset:
 
     @staticmethod
     def openai_tool_schemas() -> list[dict[str, Any]]:
-        """返回 OpenAI Function Calling 标准只读工具定义。"""
+        """返回 OpenAI Function Calling 标准只读工具定义（4 类纯通用只读工具）。"""
         return [
             {
                 "type": "function",
@@ -242,7 +208,7 @@ class InvestigationToolset:
                         "properties": {
                             "query": {
                                 "type": "string",
-                                "description": "告警名称、故障现象或关键词，例如 'DemoServiceHighErrorRate 5xx 连接池'",
+                                "description": "告警名称、故障现象或关键词，例如 'ServiceProbeFailed OOM 连接池超时'",
                             },
                             "top_k": {"type": "integer", "default": 2},
                         },
@@ -254,13 +220,13 @@ class InvestigationToolset:
                 "type": "function",
                 "function": {
                     "name": "query_prometheus",
-                    "description": "执行只读 PromQL 即时查询，获取 CPU、内存、5xx 错误率、磁盘占用、服务存活(up)等真实监控数值。",
+                    "description": "执行只读 PromQL 即时查询，获取黑盒探活(probe_success/probe_duration_seconds)、容器(cAdvisor)及宿主机(Node Exporter)真实指标。",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "promql": {
                                 "type": "string",
-                                "description": "合法的 PromQL 查询语句，如 demo_app_cpu_percent 或 up{job='demo-service'}",
+                                "description": "合法的 PromQL 语句，如 probe_success 或 container_memory_working_set_bytes",
                             }
                         },
                         "required": ["promql"],
@@ -277,7 +243,7 @@ class InvestigationToolset:
                         "properties": {
                             "container_name": {
                                 "type": "string",
-                                "description": "Docker 容器名称，例如 opspilot-demo-service",
+                                "description": "Docker 容器名称，例如 my-web-app 或 opspilot-backend",
                             }
                         },
                         "required": ["container_name"],
@@ -288,13 +254,13 @@ class InvestigationToolset:
                 "type": "function",
                 "function": {
                     "name": "get_container_logs",
-                    "description": "拉取目标容器最近的脱敏运行日志，定位报错堆栈、慢查询、缓存泄漏或超时线索。",
+                    "description": "拉取目标容器最近的脱敏运行日志，定位报错堆栈、慢查询、内存泄漏或超时线索。",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "container_name": {
                                 "type": "string",
-                                "description": "Docker 容器名称，例如 opspilot-demo-service",
+                                "description": "Docker 容器名称，例如 my-web-app 或 opspilot-backend",
                             },
                             "tail": {"type": "integer", "default": 40},
                         },
@@ -302,19 +268,11 @@ class InvestigationToolset:
                     },
                 },
             },
-            {
-                "type": "function",
-                "function": {
-                    "name": "check_temp_disk_dir",
-                    "description": "只读检查业务隔离临时日志目录的磁盘总占用和体积最大的日志文件列表。",
-                    "parameters": {"type": "object", "properties": {}},
-                },
-            },
         ]
 
 
 def summarize_tool_result(tool_name: str, result: dict[str, Any]) -> tuple[str, str]:
-    """为前端可视化证据链生成简洁可读摘要 + 原始片段预览。"""
+    """为证据链生成简洁可读摘要 + 原始片段预览。"""
     preview = json.dumps(result, ensure_ascii=False)[:600]
     if not result.get("ok"):
         return f"调用未获取到数据：{result.get('error', 'unknown')}", preview
@@ -338,11 +296,6 @@ def summarize_tool_result(tool_name: str, result: dict[str, Any]) -> tuple[str, 
     if tool_name == "get_container_logs":
         return (
             f"拉取 {result.get('total_lines')} 行日志，发现 {result.get('error_line_count')} 行 ERROR/WARN",
-            preview,
-        )
-    if tool_name == "check_temp_disk_dir":
-        return (
-            f"隔离日志目录占用 {result.get('total_mb')} MB（共 {result.get('file_count')} 个文件）",
             preview,
         )
     return "工具执行完成", preview

@@ -81,9 +81,7 @@ class AlertDeduplicator:
             annotations = alert.annotations
             alertname = labels.get("alertname", "UnnamedAlert")
             service = labels.get("service") or labels.get("job") or "unknown-service"
-            container = labels.get("container") or (
-                "opspilot-demo-service" if service == "demo-service" else ""
-            )
+            container = labels.get("container") or labels.get("name") or ""
             severity = labels.get("severity", "warning").lower()
             if severity not in SEVERITY_RANK:
                 severity = "warning"

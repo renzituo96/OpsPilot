@@ -1,25 +1,22 @@
-# SOP-04：临时日志目录与宿主机磁盘空间告警处置手册
+# SOP-04：宿主机磁盘空间与 Inode 告警排障手册
 
-- **适用告警**：`DemoServiceTempDiskHigh`, `HostRootDiskLow`
+- **适用告警**：`HostRootDiskLow`
 - **故障类别**：`disk`
-- **关键词**：磁盘满, 磁盘空间, 临时日志, temp disk, disk full, debug dump, 日志清理
+- **关键词**：磁盘, 空间不足, 根分区, disk, inode, HostRootDiskLow, 日志占满, No space left
 
 ## 1. 现象特征
-1. 业务临时日志目录占用 `demo_temp_disk_usage_bytes` 超过 80MB 阈值，或宿主机根分区磁盘使用率超过 85%。
-2. 磁盘一旦写满将导致应用写日志失败、数据库无法写入甚至容器崩溃。
+1. 宿主机根分区使用率超过 `85%`，随时可能触发 `No space left on device` 导致应用写日志失败、数据库拒写甚至容器崩溃。
 
-## 2. 标准排查步骤（只读取证）
-1. **检查磁盘指标**：查询 `demo_temp_disk_usage_bytes` 及宿主机根分区可用空间。
-2. **定位大文件**：调用只读目录检查工具 `check_temp_disk_dir`，列出隔离日志目录中体积最大的 `.log` / `.tmp` 文件名称与占用大小。
-3. **确认日志来源**：排查是否因调试级别日志（DEBUG）未关闭或缺少 logrotate 日志轮转策略导致堆积。
+## 2. 标准排查步骤（L0 只读取证）
+1. **核实磁盘水位**：查询 `(1 - (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})) * 100` 确认精确占比。
+2. **检查关联容器日志与状态**：调用 `get_container_status` 确认业务容器是否已受磁盘影响异常退出。
 
-## 3. 常见根因
-- 业务未配置日志滚动切割（logrotate），历史调试日志/转储文件（如 `order_debug_dump_*.log`）持续堆积。
-- 容器标准输出日志未限制 `max-size`，长期占用宿主机磁盘。
+## 3. 分级处置策略
+- **高危红线（始终人工处理）**：宿主机磁盘清理存在误删业务数据与日志句柄未释放风险，**一律推荐 `manual_escalation`**，严禁 AI 自动删除宿主机或业务目录中的任何文件。
 
-## 4. 分级处置策略
-- **L1（低风险可逆，支持自动自愈或一键审批）**：执行安全白名单动作 `clean_temp_logs`，**严格限定**仅清理隔离目录 `/app/chaos_disk` 下的 `.log` / `.tmp` 临时归档文件，绝不触碰业务数据目录与系统关键目录。
-- **L2（宿主机根分区满）**：宿主机层面的磁盘清理或扩容属于高风险变更，必须由 SRE 人工核实大文件归属后手动处理。
-
-## 5. 恢复验收标准
-- 清理后隔离日志目录占用降至 10MB 以下，`DemoServiceTempDiskHigh` 告警自动恢复。
+## 4. 人工安全排查与清理步骤
+1. SSH 登录宿主机同时检查容量与 Inode：`df -h && df -i`。
+2. 逐级定位大目录：`du -xh --max-depth=1 / 2>/dev/null | sort -hr | head -n 15`。
+3. 排查已被删除但进程仍占句柄的“幽灵大文件”：`lsof +L1 | grep -i deleted`。
+4. **安全清空正在写入的超大日志**：使用 `truncate -s 0 <日志路径>`（切勿直接 `rm -f` 正在被进程打开的文件）；清理无用 Docker 镜像缓存可用 `docker image prune -f` 与 `docker builder prune -f`。
+5. 长期根治：配置 `/etc/docker/daemon.json` 容器日志轮转（`max-size: 20m, max-file: 3`）及 `logrotate` 定期切割压缩。

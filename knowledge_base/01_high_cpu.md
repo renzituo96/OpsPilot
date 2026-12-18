@@ -1,26 +1,22 @@
-# SOP-01：业务容器与宿主机 CPU 使用率飙升排查手册
+# SOP-01：容器与宿主机 CPU 持续高负载排障手册
 
-- **适用告警**：`DemoServiceHighCPU`, `HostHighCPUUsage`
+- **适用告警**：`ContainerHighCPU`, `HostHighCPUUsage`
 - **故障类别**：`cpu`
-- **关键词**：CPU飙升, 高负载, 死循环, 线程打满, report_aggregator, high cpu
+- **关键词**：CPU, 飙升, 高负载, 负载过高, 满载, ContainerHighCPU, HostHighCPUUsage, 热点线程
 
 ## 1. 现象特征
-1. Prometheus 指标 `demo_app_cpu_percent` 持续超过 75% 或宿主机 CPU 利用率持续超过 85%。
-2. 可能伴随接口 P95 响应延迟升高、请求排队或上游超时。
+1. cAdvisor 容器 CPU 核使用率持续超过 `0.85` 核，或宿主机 CPU 使用率超过 `85%`。
+2. 伴随接口延迟升高、请求排队或健康检查响应变慢。
 
-## 2. 标准排查步骤（只读取证）
-1. **核验指标趋势**：查询 `demo_app_cpu_percent` 以及 `rate(demo_http_requests_total[1m])`，区分是“突发流量高峰”还是“单实例计算逻辑死循环/慢任务”。
-2. **核验容器状态**：检查 `opspilot-demo-service` 是否处于 `running` 状态，是否存在频繁重启或 CPU 限流。
-3. **拉取业务日志**：查看容器最近 50 行日志，定位是否存在批量导出、全表聚合（如 `report_aggregator`）、正则回溯或异常重试循环告警。
+## 2. 标准排查步骤（L0 只读取证）
+1. **核实监控指标**：查询 `rate(container_cpu_usage_seconds_total{name!=""}[1m])` 及宿主机 `100 - (avg(rate(node_cpu_seconds_total{mode="idle"}[1m])) * 100)`，确认是单个业务容器还是宿主机整体飙高。
+2. **检查容器运行态**：调用 `get_container_status` 核实目标容器状态、重启次数及内存限额。
+3. **拉取运行日志**：调用 `get_container_logs` 检查是否存在死循环、异常重试风暴、高频 GC 或大批量报表/导出任务。
 
-## 3. 常见根因
-- 后台异步计算/报表汇总任务未做限流或缺少索引，占满容器 CPU 限额。
-- 突发业务流量洪峰超出单实例 0.5C 容量。
-- 代码死循环或 GC 频繁触发。
+## 3. 分级处置策略
+- **无状态业务容器异常死循环/卡死**：推荐 `restart_container`（目标为对应业务容器，严格受 `MANAGED_CONTAINERS` 白名单、300s 冷却与每小时 3 次熔断保护）。
+- **宿主机层面高负载（`HostHighCPUUsage`）或有状态中间件**：推荐 `manual_escalation`，严禁 AI 自动操作宿主机或数据库。
 
-## 4. 分级处置策略
-- **L1（低风险可逆）**：若确认为演示/演练注入或无状态实例短暂异常线程卡死，可执行白名单动作 `reset_demo_chaos`（清理演练状态）或 `restart_container`（无状态容器优雅重启，需遵守冷却熔断限制）。
-- **L2（高风险变更）**：若为真实代码缺陷或流量洪峰，需转研发修复或由 SRE 人工审批执行扩容/限流策略。
-
-## 5. 恢复验收标准
-- `demo_app_cpu_percent` 回落至 50% 以下，且 `/health` 接口返回 HTTP 200。
+## 4. 人工复核与根治建议
+1. 登录宿主机使用 `top -H -p <PID>` 定位高耗 CPU 线程，结合语言堆栈工具（如 `jstack` / `py-spy`）分析热点代码。
+2. 对高频重计算接口补充限流、异步队列削峰，并为容器合理设置 CPU 限额防止影响同机其他服务。

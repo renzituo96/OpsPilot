@@ -1,97 +1,76 @@
 groups:
-  - name: opspilot_demo_service_rules
+  - name: opspilot_business_probe_rules
     rules:
-      # 1. 服务宕机 / 不可达
-      - alert: DemoServiceDown
-        expr: up{job="demo-service"} == 0
-        for: 10s
+      # 1. 业务外部黑盒探活失败（宕机 / 不可达 / 返回非 2xx 错误码）
+      - alert: ServiceProbeFailed
+        expr: probe_success == 0
+        for: 15s
         labels:
           severity: critical
-          service: demo-service
-          container: opspilot-demo-service
           category: availability
         annotations:
-          summary: "业务服务 demo-service 不可达（疑似宕机）"
-          description: "Prometheus 连续 10 秒无法抓取 demo-service:8001/metrics，请立即检查容器状态与日志。"
+          summary: "业务服务 {{ $labels.service }} 外部探活失败（不可达或返回异常状态码）"
+          description: "Blackbox 连续 15 秒探测 {{ $labels.instance }} 失败，请检查容器状态、错误日志与上游依赖。"
 
-      # 2. 业务容器 CPU 飙升
-      - alert: DemoServiceHighCPU
-        expr: demo_app_cpu_percent{job="demo-service"} > 75
-        for: 15s
+      # 2. 业务外部接口响应过慢（端到端耗时超过 2s）
+      - alert: ServiceSlowResponse
+        expr: probe_duration_seconds > 2.0
+        for: 30s
         labels:
           severity: warning
-          service: demo-service
-          container: opspilot-demo-service
-          category: cpu
-        annotations:
-          summary: "业务服务 demo-service CPU 使用率持续偏高"
-          description: "demo-service 当前 CPU 使用率达到 {{ $value | printf \"%.1f\" }}%，超过阈值 75%。"
-
-      # 3. 业务容器内存飙升 / OOM 风险
-      - alert: DemoServiceHighMemory
-        expr: demo_app_memory_usage_ratio{job="demo-service"} > 0.70
-        for: 10s
-        labels:
-          severity: critical
-          service: demo-service
-          container: opspilot-demo-service
-          category: memory
-        annotations:
-          summary: "业务服务 demo-service 内存使用率过高（存在 OOM 风险）"
-          description: "demo-service 当前内存占比达到 {{ $value | humanizePercentage }}，接近容器 192MB 限额。"
-
-      # 4. HTTP 5xx 错误风暴
-      - alert: DemoServiceHighErrorRate
-        expr: |
-          (
-            sum(rate(demo_http_requests_total{status=~"5.."}[1m]))
-            /
-            clamp_min(sum(rate(demo_http_requests_total[1m])), 0.001)
-          ) > 0.20
-          and sum(rate(demo_http_requests_total{status=~"5.."}[1m])) > 0.2
-        for: 10s
-        labels:
-          severity: critical
-          service: demo-service
-          container: opspilot-demo-service
-          category: http_5xx
-        annotations:
-          summary: "业务服务 demo-service 接口 5xx 错误率飙升"
-          description: "demo-service 近 1 分钟 HTTP 5xx 错误率超过 20%（当前 {{ $value | humanizePercentage }}），疑似代码异常或上游依赖故障。"
-
-      # 5. 接口响应延迟 P95 过高
-      - alert: DemoServiceHighLatency
-        expr: |
-          histogram_quantile(
-            0.95,
-            sum(rate(demo_http_request_duration_seconds_bucket{job="demo-service"}[1m])) by (le)
-          ) > 1.0
-        for: 15s
-        labels:
-          severity: warning
-          service: demo-service
-          container: opspilot-demo-service
           category: latency
         annotations:
-          summary: "业务服务 demo-service 接口 P95 延迟超过 1s"
-          description: "demo-service P95 响应耗时达到 {{ $value | printf \"%.2f\" }}s，服务吞吐能力明显下降。"
+          summary: "业务服务 {{ $labels.service }} 接口响应耗时超过 2 秒"
+          description: "Blackbox 探测 {{ $labels.instance }} 耗时达到 {{ $value | printf \"%.2f\" }}s，疑似高负载或上游阻塞。"
 
-      # 6. 业务隔离日志目录磁盘占用告警（安全演练专用）
-      - alert: DemoServiceTempDiskHigh
-        expr: demo_temp_disk_usage_bytes{job="demo-service"} > 80 * 1024 * 1024
-        for: 10s
+  - name: opspilot_container_and_host_rules
+    rules:
+      # 3. 容器 CPU 持续过高（cAdvisor 零代码自动采集宿主机全部容器）
+      - alert: ContainerHighCPU
+        expr: rate(container_cpu_usage_seconds_total{name!=""}[1m]) > 0.85
+        for: 30s
         labels:
           severity: warning
-          service: demo-service
-          container: opspilot-demo-service
-          category: disk
+          service: "{{ $labels.name }}"
+          container: "{{ $labels.name }}"
+          category: cpu
         annotations:
-          summary: "业务临时日志目录占用超过 80MB 阈值"
-          description: "demo-service 临时日志目录当前已占用 {{ $value | humanize1024 }}B，建议及时清理归档日志释放磁盘空间。"
+          summary: "容器 {{ $labels.name }} CPU 持续高负载"
+          description: "容器 {{ $labels.name }} 近 1 分钟 CPU 占用达到 {{ $value | printf \"%.2f\" }} 核，请排查热点进程或业务日志。"
 
-  - name: opspilot_host_and_container_rules
-    rules:
-      # 7. 宿主机 CPU 过载
+      # 4. 容器内存使用率过高（仅针对配置了内存限额的容器）
+      - alert: ContainerHighMemory
+        expr: |
+          (
+            container_memory_working_set_bytes{name!=""}
+            /
+            container_spec_memory_limit_bytes{name!=""}
+          ) > 0.85
+          and container_spec_memory_limit_bytes{name!=""} > 0
+        for: 30s
+        labels:
+          severity: critical
+          service: "{{ $labels.name }}"
+          container: "{{ $labels.name }}"
+          category: memory
+        annotations:
+          summary: "容器 {{ $labels.name }} 内存使用率超过 85%（存在 OOM 风险）"
+          description: "容器 {{ $labels.name }} 当前内存占比达到 {{ $value | humanizePercentage }}，接近容器内存上限。"
+
+      # 5. 容器触发 Linux OOM Killer
+      - alert: ContainerOOMKilled
+        expr: increase(container_oom_events_total{name!=""}[5m]) > 0
+        for: 0s
+        labels:
+          severity: critical
+          service: "{{ $labels.name }}"
+          container: "{{ $labels.name }}"
+          category: memory
+        annotations:
+          summary: "检测到容器 {{ $labels.name }} 触发 Linux OOM Killer"
+          description: "容器 {{ $labels.name }} 在最近 5 分钟内发生内存溢出被内核强杀（ExitCode=137）。"
+
+      # 6. 宿主机 CPU 过载
       - alert: HostHighCPUUsage
         expr: 100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[1m])) * 100) > 85
         for: 30s
@@ -103,7 +82,7 @@ groups:
           summary: "云服务器宿主机 CPU 使用率超过 85%"
           description: "宿主机 {{ $labels.instance }} 当前 CPU 使用率为 {{ $value | printf \"%.1f\" }}%。"
 
-      # 8. 宿主机内存紧张
+      # 7. 宿主机内存紧张
       - alert: HostHighMemoryUsage
         expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100 > 85
         for: 30s
@@ -115,7 +94,7 @@ groups:
           summary: "云服务器宿主机可用内存不足（使用率 > 85%）"
           description: "宿主机 {{ $labels.instance }} 内存使用率达到 {{ $value | printf \"%.1f\" }}%。"
 
-      # 9. 宿主机根分区磁盘不足
+      # 8. 宿主机根分区磁盘不足
       - alert: HostRootDiskLow
         expr: (1 - (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})) * 100 > 85
         for: 30s
@@ -126,16 +105,3 @@ groups:
         annotations:
           summary: "云服务器根分区磁盘使用率超过 85%"
           description: "宿主机 {{ $labels.instance }} 根分区使用率达到 {{ $value | printf \"%.1f\" }}%。"
-
-      # 10. 容器发生 OOMKilled
-      - alert: ContainerOOMKilled
-        expr: increase(container_oom_events_total{name=~"opspilot-.*"}[5m]) > 0
-        for: 0s
-        labels:
-          severity: critical
-          service: demo-service
-          container: opspilot-demo-service
-          category: memory
-        annotations:
-          summary: "检测到业务容器触发 Linux OOM Killer"
-          description: "容器 {{ $labels.name }} 在最近 5 分钟内发生内存溢出被内核强制终止。"

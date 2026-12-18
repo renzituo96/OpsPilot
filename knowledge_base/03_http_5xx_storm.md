@@ -1,26 +1,22 @@
-# SOP-03：业务接口 HTTP 5xx 错误风暴与高延迟排查手册
+# SOP-03：业务接口 HTTP 5xx 与高延迟排障手册
 
-- **适用告警**：`DemoServiceHighErrorRate`, `DemoServiceHighLatency`
+- **适用告警**：`ServiceSlowResponse`, `ServiceProbeFailed`
 - **故障类别**：`http_5xx`
-- **关键词**：HTTP 500, 5xx, 错误率飙升, 高延迟, P95, ConnectionPoolExhaustedError, 数据库连接池耗尽
+- **关键词**：5xx, 500, 502, 503, 504, 延迟, 超时, 响应慢, 连接池, ServiceSlowResponse, latency
 
 ## 1. 现象特征
-1. 近 1 分钟 HTTP 5xx 错误率超过 20%，伴随 P95 响应延迟超过 1 秒。
-2. 前端或调用方大量收到 `500 Internal Server Error` 或超时报错。
+1. Blackbox 外部探测延迟 `probe_duration_seconds` 持续超过 `2s`，或外部探活返回非 2xx 错误状态码（500/502/503/504）。
+2. 用户侧反馈页面白屏、接口报错或请求长时间转圈超时。
 
-## 2. 标准排查步骤（只读取证）
-1. **核验业务指标**：查询 5xx 请求速率与 P95 延迟指标，同时核对 CPU 与内存水位，排除资源打满引发的次生超时。
-2. **拉取业务错误日志**：提取 `opspilot-demo-service` 最近 50 行 ERROR 日志，重点定位异常堆栈、TraceID 及上游依赖错误（如 `ConnectionPoolExhaustedError`、慢 SQL、上游超时）。
-3. **确认容器存活状态**：核实容器是否健康运行且未发生频繁崩溃重启。
+## 2. 标准排查步骤（L0 只读取证）
+1. **核实外部探测指标**：查询 `probe_success`、`probe_http_status_code` 与 `probe_duration_seconds`，确认是完全不可达还是慢响应/5xx。
+2. **拉取脱敏错误日志**：调用 `get_container_logs` 检索 `ERROR`、`Timeout`、`ConnectionPool`、`deadlock`、`500` 等核心堆栈线索。
+3. **检查容器资源与状态**：调用 `get_container_status` 排除容器 OOM 重启或资源耗尽引发的连锁超时。
 
-## 3. 常见根因
-- 下游数据库连接池耗尽（如 `order-db` 慢查询阻塞连接归还，导致 `active=50/50`）。
-- 近期发布引入代码空指针/配置错误。
-- 下游依赖接口抖动或熔断未生效。
+## 3. 分级处置策略
+- **无状态应用容器连接池/线程池假死导致持续 5xx**：推荐 `restart_container` 优雅重启重置连接池止损（受 `MANAGED_CONTAINERS` 白名单保护）。
+- **明确为上游数据库慢查询、第三方依赖故障或新发布代码缺陷**：推荐 `manual_escalation`，优先回滚发布版本或转 DBA/研发定位根治。
 
-## 4. 分级处置策略
-- **L1 / 演练止损**：若确认故障为可恢复的瞬时连接池卡死或演练注入，可通过人工审批执行 `restart_container` 重建连接池止损（演练环境可辅助执行 `reset_demo_chaos`）。
-- **L2 生产根治**：必须由 DBA 与业务研发介入排查慢 SQL、补充索引、调整连接池超时参数或执行版本回滚。
-
-## 5. 恢复验收标准
-- 连续探活 `/health` 和 `/api/orders` 均返回 HTTP 200，5xx 错误率回落至 1% 以下。
+## 4. 人工复核与根治建议
+1. 在宿主机使用 `curl -o /dev/null -s -w "TCP:%{time_connect}s TTFB:%{time_starttransfer}s Code:%{http_code}\n" <URL>` 判断慢在网络还是后端处理。
+2. 为所有下游 DB/Redis/HTTP 调用配置严格超时与熔断降级，排查并优化慢 SQL 索引。

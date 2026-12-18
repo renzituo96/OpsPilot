@@ -61,15 +61,10 @@ __all__ = [
 ]
 
 
-def native_command_for(action: str, target: str, host_project_dir: str = "/opt/opspilot") -> str:
+def native_command_for(action: str, target: str) -> str:
     """将白名单动作映射为直观透明的原生 Linux / Docker 命令（供人工参考或直接执行）。"""
-    base = host_project_dir.rstrip("/")
-    if action == "clean_temp_logs":
-        return f"rm -f {base}/data/chaos_disk/*.log {base}/data/chaos_disk/*.tmp"
-    if action == "restart_container":
-        return f"docker restart {target or 'opspilot-demo-service'}"
-    if action == "reset_demo_chaos":
-        return "curl -X POST http://127.0.0.1:8001/internal/chaos/reset"
+    if action == "restart_container" and target:
+        return f"docker restart {target}"
     return "top -bn1 | head -n 15 && free -h && df -h / && docker ps -a"
 
 
@@ -308,7 +303,7 @@ class ChatOpsNotifier:
         if proposal:
             act = proposal["action"]
             act_label = ACTION_METADATA.get(act, {}).get("label", act)
-            native_cmd = native_command_for(act, proposal["target"], self.cfg.host_project_dir)
+            native_cmd = native_command_for(act, proposal["target"])
             fields.append(("建议动作", f"[{proposal['risk_level']}] {act_label}"))
             fields.append(("目标对象", f"`{proposal['target']}`"))
 
@@ -640,7 +635,7 @@ class ChatOpsCommandRouter:
                         color="blue",
                     )
                 desc = (
-                    "开启后，白名单内的低风险清理与托管容器恢复将由 AI 自动执行并复检。"
+                    "开启后，托管白名单（MANAGED_CONTAINERS）内的无状态业务容器异常将由 AI 自动重启并复检。"
                     if target_enabled
                     else "关闭后，后续故障将仅推送诊断与审批按钮，等待你点击确认后再执行。"
                 )
@@ -808,7 +803,7 @@ class ChatOpsCommandRouter:
         ]
         body = (
             f"告警降噪率 `{s['noise_reduction_rate']}%` ｜ 待处置提案 `{s['pending_approvals']}` 条 ｜ "
-            f"托管容器：`{', '.join(self.cfg.managed_containers)}`"
+            f"托管容器：`{', '.join(self.cfg.managed_containers) or '未配置（纯人工审批模式）'}`"
         )
         return self._finish(
             "📊 OpsPilot 运行总览",
@@ -1010,7 +1005,7 @@ class ChatOpsCommandRouter:
             detail=f"经 ChatOps 切换 AI 自动自愈开关：auto_remediate_l1={enabled}",
         )
         txt = (
-            "白名单内的低风险清理与托管容器恢复将由 **AI 自动执行并复检**。"
+            "托管白名单（`MANAGED_CONTAINERS`）内的无状态业务容器异常将由 **AI 自动重启并复检**。"
             if enabled
             else "后续故障将仅推送诊断卡片与**审批按钮**，等待人工点击确认后再执行。"
         )

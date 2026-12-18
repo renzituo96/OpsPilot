@@ -1,28 +1,5 @@
 services:
-  # 1. 模拟企业业务微服务（暴露 /metrics 与日志，受严格资源限制方便安全演练）
-  demo-service:
-    build:
-      context: ./demo-service
-    container_name: opspilot-demo-service
-    restart: unless-stopped
-    cpus: "0.50"
-    mem_limit: 192m
-    memswap_limit: 192m
-    ports:
-      - "8001:8001"
-    environment:
-      - TZ=Asia/Shanghai
-      - CHAOS_DISK_DIR=/tmp/chaos_disk
-      - MEMORY_LIMIT_MB=192
-    volumes:
-      - ./data/chaos_disk:/tmp/chaos_disk
-    labels:
-      com.opspilot.managed: "true"
-      com.opspilot.service: "demo-service"
-    networks:
-      - opspilot-net
-
-  # 2. OpsPilot 核心后端（告警降噪 + AI 排障 Agent + 轻量 RAG + 安全自愈 API）
+  # 1. OpsPilot 核心后端（告警降噪 + AI 只读取证 Agent + SOP 自动监听 + 飞书长连接 + 白名单自愈）
   opspilot-backend:
     build:
       context: ./backend
@@ -37,22 +14,18 @@ services:
     environment:
       - TZ=Asia/Shanghai
       - PROMETHEUS_URL=http://prometheus:9090
-      - DEMO_SERVICE_URL=http://demo-service:8001
       - DATABASE_PATH=/app/data/opspilot.db
       - KNOWLEDGE_BASE_DIR=/app/knowledge_base
-      - CHAOS_DISK_DIR=/app/chaos_disk
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./knowledge_base:/app/knowledge_base:ro
       - ./data/opspilot:/app/data
-      - ./data/chaos_disk:/app/chaos_disk
     depends_on:
       - prometheus
-      - demo-service
     networks:
       - opspilot-net
 
-  # 3. Grafana 企业级可视化大盘（自动装配 Prometheus 数据源与 2 张 AIOps/基础设施大盘）
+  # 2. Grafana 企业级可视化大盘（自动装配 Prometheus 数据源与 2 张 AIOps/云原生大盘）
   grafana:
     image: ${GRAFANA_IMAGE:-grafana/grafana:11.4.0}
     container_name: opspilot-grafana
@@ -77,7 +50,7 @@ services:
     networks:
       - opspilot-net
 
-  # 4. Prometheus 监控指标采集与告警规则引擎
+  # 3. Prometheus 监控指标采集与告警规则引擎
   prometheus:
     image: ${PROMETHEUS_IMAGE:-prom/prometheus:v2.55.1}
     container_name: opspilot-prometheus
@@ -98,7 +71,7 @@ services:
     networks:
       - opspilot-net
 
-  # 5. Alertmanager 告警路由与 Webhook 推送
+  # 4. Alertmanager 告警路由与 Webhook 推送
   alertmanager:
     image: ${ALERTMANAGER_IMAGE:-prom/alertmanager:v0.27.0}
     container_name: opspilot-alertmanager
@@ -114,7 +87,7 @@ services:
     networks:
       - opspilot-net
 
-  # 6. Node Exporter 宿主机系统指标采集
+  # 5. Node Exporter 宿主机系统指标采集
   node-exporter:
     image: ${NODE_EXPORTER_IMAGE:-prom/node-exporter:v1.8.2}
     container_name: opspilot-node-exporter
@@ -133,7 +106,7 @@ services:
     networks:
       - opspilot-net
 
-  # 7. cAdvisor 容器资源指标采集
+  # 6. cAdvisor 容器资源指标采集（零代码采集宿主机全部 Docker 容器 CPU/内存/OOM）
   cadvisor:
     image: ${CADVISOR_IMAGE:-gcr.io/cadvisor/cadvisor:v0.49.1}
     container_name: opspilot-cadvisor
@@ -152,7 +125,7 @@ services:
     networks:
       - opspilot-net
 
-  # 8. Blackbox Exporter 外部黑盒探针（零代码侵入探测任意业务 HTTP/TCP 存活、状态码与延迟）
+  # 7. Blackbox Exporter 外部黑盒探针（零代码侵入探测任意业务 HTTP/TCP 存活、状态码与延迟）
   blackbox-exporter:
     image: ${BLACKBOX_EXPORTER_IMAGE:-prom/blackbox-exporter:v0.25.0}
     container_name: opspilot-blackbox

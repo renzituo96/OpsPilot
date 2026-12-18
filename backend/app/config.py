@@ -44,14 +44,14 @@ class Settings:
         default_factory=lambda: int(os.getenv("ALERT_DEDUP_COOLDOWN_SECONDS", "60"))
     )
 
-    # 三级安全风控与 AI 自动自愈护栏（默认开启白名单自愈，受容器白名单 + 冷却期 + 每小时熔断保护）
+    # 安全风控与白名单 AI 自动自愈护栏（仅支持托管无状态容器重启，受容器白名单 + 冷却期 + 每小时熔断保护）
     auto_remediate_l1: bool = field(
         default_factory=lambda: _parse_bool(os.getenv("AUTO_REMEDIATE_L1"), True)
     )
     l1_auto_actions: list[str] = field(
         default_factory=lambda: _parse_csv(
             os.getenv("L1_AUTO_ACTIONS"),
-            ["clean_temp_logs", "reset_demo_chaos", "restart_container"],
+            ["restart_container"],
         )
     )
     remediation_cooldown_seconds: int = field(
@@ -93,16 +93,10 @@ class Settings:
     feishu_chat_id: str = field(
         default_factory=lambda: os.getenv("FEISHU_CHAT_ID", "").strip()
     )
-    host_project_dir: str = field(
-        default_factory=lambda: os.getenv("HOST_PROJECT_DIR", "/opt/opspilot").rstrip("/")
-    )
 
     # 基础设施地址与路径
     prometheus_url: str = field(
         default_factory=lambda: os.getenv("PROMETHEUS_URL", "http://prometheus:9090").rstrip("/")
-    )
-    demo_service_url: str = field(
-        default_factory=lambda: os.getenv("DEMO_SERVICE_URL", "http://demo-service:8001").rstrip("/")
     )
     database_path: Path = field(
         default_factory=lambda: Path(os.getenv("DATABASE_PATH", "./data/opspilot.db"))
@@ -110,13 +104,8 @@ class Settings:
     knowledge_base_dir: Path = field(
         default_factory=lambda: Path(os.getenv("KNOWLEDGE_BASE_DIR", "../knowledge_base"))
     )
-    chaos_disk_dir: Path = field(
-        default_factory=lambda: Path(os.getenv("CHAOS_DISK_DIR", "../data/chaos_disk"))
-    )
     managed_containers: list[str] = field(
-        default_factory=lambda: _parse_csv(
-            os.getenv("MANAGED_CONTAINERS"), ["opspilot-demo-service"]
-        )
+        default_factory=lambda: _parse_csv(os.getenv("MANAGED_CONTAINERS"), [])
     )
 
     @property
