@@ -1112,3 +1112,119 @@ def test_dual_track_ai_chat_and_interactive_card_button_approval(tmp_path: Path)
         )
         assert rej_res["toast_type"] == "success"
         assert app.state.db.get_remediation(rem2)["status"] == "rejected"
+
+
+def test_natural_language_toggle_auto_and_prune_interactive_buttons(tmp_path: Path):
+    """验证口语说「帮我关闭自愈功能」「帮我清理 7 天前历史记录」均秒级弹出交互确认按钮卡片，点击后安全生效。"""
+    import json
+    from unittest.mock import MagicMock, patch
+    import httpx
+
+    kb_dir = Path(__file__).resolve().parents[2] / "knowledge_base"
+    cfg = Settings(
+        llm_mode="mock",
+        database_path=tmp_path / "test_nl_buttons.db",
+        knowledge_base_dir=kb_dir,
+        chaos_disk_dir=tmp_path / "chaos",
+        prometheus_url="http://127.0.0.1:19999",
+        demo_service_url="http://127.0.0.1:19998",
+        auto_remediate_l1=True,
+        feishu_app_id="cli_mock_app",
+        feishu_app_secret="sec_mock_secret",
+        feishu_chat_id="oc_ops_nl",
+    )
+    app = create_app(cfg, enable_reconciler=False)
+    ws_runner = app.state.feishu_ws
+
+    orig_post = httpx.Client.post
+
+    def _fake_post(self_cli, url, *args, **kwargs):
+        url_str = str(url)
+        if "open.feishu.cn" not in url_str:
+            return orig_post(self_cli, url, *args, **kwargs)
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        if "tenant_access_token" in url_str:
+            resp.json.return_value = {"code": 0, "tenant_access_token": "t-nl", "expire": 7200}
+        else:
+            resp.json.return_value = {"code": 0, "msg": "success"}
+        return resp
+
+    with patch("httpx.Client.post", _fake_post):
+        # 1) 口语「帮我关闭自愈功能」：先不直接变更，必须弹出 [确认关闭自动自愈] + [取消] 按钮
+        r_off = ws_runner.process_feishu_event(
+            event_id="evt-t-1",
+            message_id="om_t_1",
+            chat_id="oc_ops_nl",
+            chat_type="group",
+            sender_open_id="ou_sre",
+            sender_type="user",
+            message_type="text",
+            raw_content=json.dumps({"text": "@_user_1 帮我关闭自愈功能"}),
+        )
+        assert cfg.auto_remediate_l1 is True  # 未点击确认前绝不擅自变更
+        btns = r_off.get("action_buttons") or []
+        assert len(btns) == 2
+        assert btns[0]["value"] == {"op": "toggle_auto", "enabled": False}
+        assert btns[1]["value"]["op"] == "cancel"
+
+        # 2) 点击「确认关闭自动自愈」按钮：正式生效并原地返回橙色已关闭卡片
+        act_off = ws_runner.process_card_action(
+            event_id="evt-c-1",
+            action_value={"op": "toggle_auto", "enabled": False},
+            operator_open_id="ou_sre",
+            open_message_id="om_t_1",
+            open_chat_id="oc_ops_nl",
+        )
+        assert act_off["toast_type"] == "success"
+        assert cfg.auto_remediate_l1 is False
+        assert act_off["card"]["header"]["template"] == "orange"
+
+        # 3) 口语「帮我清理 7 天前的历史记录」：弹出 [确认清理历史（保留 7 天）] 按钮并点击生效
+        r_prune = ws_runner.process_feishu_event(
+            event_id="evt-t-2",
+            message_id="om_t_2",
+            chat_id="oc_ops_nl",
+            chat_type="group",
+            sender_open_id="ou_sre",
+            sender_type="user",
+            message_type="text",
+            raw_content=json.dumps({"text": "@_user_1 帮我清理 7 天前的历史记录"}),
+        )
+        pbtns = r_prune.get("action_buttons") or []
+        assert len(pbtns) == 2
+        assert pbtns[0]["value"] == {"op": "prune", "days": 7}
+
+        act_prune = ws_runner.process_card_action(
+            event_id="evt-c-2",
+            action_value={"op": "prune", "days": 7},
+            operator_open_id="ou_sre",
+            open_message_id="om_t_2",
+            open_chat_id="oc_ops_nl",
+        )
+        assert act_prune["toast_type"] == "success"
+        assert act_prune["card"]["header"]["template"] == "green"
+
+        # 4) 点击「取消」按钮：安全取消不产生变更
+        act_cancel = ws_runner.process_card_action(
+            event_id="evt-c-3",
+            action_value={"op": "cancel", "label": "清理历史数据"},
+            operator_open_id="ou_sre",
+            open_message_id="om_t_3",
+            open_chat_id="oc_ops_nl",
+        )
+        assert act_cancel["toast_type"] == "info"
+        assert act_cancel["card"]["header"]["template"] == "grey"
+
+        # 5) 纯咨询句「现在自动自愈开着吗？」不误弹变更按钮，走只读问答
+        r_q = ws_runner.process_feishu_event(
+            event_id="evt-t-3",
+            message_id="om_t_4",
+            chat_id="oc_ops_nl",
+            chat_type="group",
+            sender_open_id="ou_sre",
+            sender_type="user",
+            message_type="text",
+            raw_content=json.dumps({"text": "@_user_1 现在自动自愈开着吗？"}),
+        )
+        assert r_q is not None and r_q.get("action_buttons") is None

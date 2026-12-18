@@ -104,6 +104,59 @@ def build_proposal_action_buttons(proposal: dict[str, Any] | None) -> list[dict[
     ]
 
 
+def build_toggle_auto_buttons(enabled: bool) -> list[dict[str, Any]]:
+    """为自然语言触发的自动自愈开关变更生成确认/取消交互按钮。"""
+    label = "✅ 确认开启自动自愈" if enabled else "⏸️ 确认关闭自动自愈"
+    desc = (
+        "开启后，白名单内的低风险清理与托管容器恢复将由 AI 自动执行并复检。"
+        if enabled
+        else "关闭后，后续故障将仅推送诊断方案与审批按钮，等待人工点击确认后再执行。"
+    )
+    return [
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": label},
+            "type": "primary" if enabled else "danger",
+            "value": {"op": "toggle_auto", "enabled": enabled},
+            "confirm": {
+                "title": {"tag": "plain_text", "content": f"确认{'开启' if enabled else '关闭'} AI 自动自愈？"},
+                "text": {"tag": "plain_text", "content": desc},
+            },
+        },
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "取消"},
+            "type": "default",
+            "value": {"op": "cancel", "label": "切换自动自愈"},
+        },
+    ]
+
+
+def build_prune_buttons(days: int) -> list[dict[str, Any]]:
+    """为自然语言触发的历史数据清理生成确认/取消交互按钮。"""
+    return [
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": f"🧹 确认清理历史（保留 {days} 天）"},
+            "type": "danger",
+            "value": {"op": "prune", "days": days},
+            "confirm": {
+                "title": {"tag": "plain_text", "content": "确认清理已闭环历史数据？"},
+                "text": {
+                    "tag": "plain_text",
+                    "content": f"将安全清理 {days} 天前的已闭环事件/告警/旧日志并回收空间，正在处理的活跃故障不受影响。",
+                },
+            },
+        },
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "取消"},
+            "type": "default",
+            "value": {"op": "cancel", "label": "清理历史数据"},
+        },
+    ]
+
+
 def build_feishu_card(
     title: str,
     markdown_body: str,
@@ -811,6 +864,11 @@ class ChatOpsCommandRouter:
         if cmd in ("清理历史", "清理", "prune", "clean"):
             return self._cmd_prune(rest[0] if rest else None, operator, push_reply)
 
+        # --- 轨道 1.5：自然语言运维变更意图识别（秒级弹出交互确认按钮卡片，绝不越权执行） ---
+        nl_confirm = self._detect_natural_mutation_intent(text, push_reply)
+        if nl_confirm is not None:
+            return nl_confirm
+
         # --- 轨道 2：自然语言只读 AI 运维助手 ---
         if self.agent is not None:
             return self._cmd_ai_chat(text, push_reply)
@@ -869,6 +927,79 @@ class ChatOpsCommandRouter:
             "- `开启自愈` ｜ `关闭自愈` ｜ `清理历史 7`（或 `0`）｜ `绑定本群`"
         )
 
+    def _detect_natural_mutation_intent(
+        self, text: str, push_reply: bool
+    ) -> dict[str, Any] | None:
+        """
+        识别口语化的平台策略/维护变更请求（如「帮我关闭自愈功能」「清空历史记录」）：
+        不直接变更生产配置，而是毫秒级弹出带二次确认弹窗的飞书交互卡片按钮供人工点击确认。
+        """
+        t = text.strip()
+        is_pure_question = (
+            any(q in t for q in ("吗", "么", "是否", "开了没", "关了没", "什么状态", "怎样", "如何"))
+            and not any(v in t for v in ("帮我", "请", "把", "给我", "马上", "立刻"))
+        )
+
+        # 1) 口语开启/关闭自动自愈
+        if "自愈" in t and not is_pure_question:
+            want_off = any(k in t for k in ("关", "停", "禁", "取消", "不要", "别开"))
+            want_on = any(k in t for k in ("开", "启", "恢复", "打开", "允许"))
+            if want_off or want_on:
+                target_enabled = False if want_off else True
+                cur_txt = "✅ 已开启" if self.cfg.auto_remediate_l1 else "⏸️ 已关闭"
+                tgt_txt = "✅ 开启" if target_enabled else "⏸️ 关闭"
+                if self.cfg.auto_remediate_l1 == target_enabled:
+                    return self._finish(
+                        "ℹ️ 当前已是目标状态",
+                        f"AI 自动自愈当前已处于 **{cur_txt}** 状态，无需重复变更。",
+                        ok=True,
+                        push_reply=push_reply,
+                        color="blue",
+                    )
+                desc = (
+                    "开启后，白名单内的低风险清理与托管容器恢复将由 AI 自动执行并复检。"
+                    if target_enabled
+                    else "关闭后，后续故障将仅推送诊断与审批按钮，等待你点击确认后再执行。"
+                )
+                return self._finish(
+                    f"⚡ 待确认变更 · {'开启' if target_enabled else '关闭'} AI 自动自愈",
+                    f"{desc}\n请点击下方按钮确认生效。",
+                    ok=True,
+                    push_reply=push_reply,
+                    color="orange",
+                    fields=[("当前状态", cur_txt), ("目标状态", tgt_txt)],
+                    action_buttons=build_toggle_auto_buttons(target_enabled),
+                    footer_note="安全红线 · 口语变更需点击确认后生效",
+                    extra={"intent": "toggle_auto", "target_enabled": target_enabled},
+                )
+
+        # 2) 口语清理历史记录/旧日志
+        if (
+            any(k in t for k in ("清理", "清空", "删", "清除"))
+            and any(k in t for k in ("历史", "记录", "旧日志", "旧数据", "归档"))
+            and not is_pure_question
+        ):
+            m = re.search(r"(\d+)\s*天", t)
+            if m:
+                days = int(m.group(1))
+            elif any(k in t for k in ("清空", "全部", "所有", "0")):
+                days = 0
+            else:
+                days = 7
+            return self._finish(
+                f"⚡ 待确认变更 · 清理历史数据（保留 {days} 天）",
+                "将安全清理超期**已闭环**事件/告警/旧日志并回收 SQLite 空间（活跃故障不受影响）。\n请点击下方按钮确认执行。",
+                ok=True,
+                push_reply=push_reply,
+                color="orange",
+                fields=[("保留策略", f"`{days} 天`"), ("活跃故障", "完整保留不删除")],
+                action_buttons=build_prune_buttons(days),
+                footer_note="安全红线 · 口语变更需点击确认后生效",
+                extra={"intent": "prune", "days": days},
+            )
+
+        return None
+
     def _cmd_ai_chat(self, question: str, push_reply: bool) -> dict[str, Any]:
         """轨道 2：自然语言只读运维对话，若识别到修复意图且有待处置提案则自动附带一键审批按钮。"""
         stats = self.db.get_dashboard_stats()
@@ -876,7 +1007,23 @@ class ChatOpsCommandRouter:
         pending_rems = self.db.list_pending_remediations()
         recent_incs = self.db.list_incidents(limit=3)
 
+        # 预先判断本次回复是否会附带交互按钮，同步告知大模型避免无按钮时空口提示“点击下方按钮”
+        q_low = question.lower()
+        wants_action = any(k in q_low for k in REPAIR_INTENT_KEYWORDS)
+        actionable_pending = [
+            p for p in pending_rems if p.get("action") != "manual_escalation"
+        ]
+        target_prop: dict[str, Any] | None = None
+        if actionable_pending:
+            for p in actionable_pending:
+                if p["id"].lower() in q_low:
+                    target_prop = p
+                    break
+            if target_prop is None and wants_action:
+                target_prop = actionable_pending[0]
+
         ctx = {
+            "will_attach_action_buttons": bool(target_prop),
             "stats": {
                 "active_incidents": stats["active_incidents"],
                 "resolved_incidents": stats["resolved_incidents"],
@@ -921,20 +1068,11 @@ class ChatOpsCommandRouter:
         answer = ai_res["answer"]
         tools_used = ai_res.get("tools_used") or []
 
-        # 判断是否需要附带可点击的「确认执行修复 / 驳回」卡片按钮
-        q_low = question.lower()
-        wants_action = any(k in q_low for k in REPAIR_INTENT_KEYWORDS)
-        actionable_pending = [
-            p for p in pending_rems if p.get("action") != "manual_escalation"
-        ]
-        target_prop: dict[str, Any] | None = None
-        if actionable_pending:
+        if target_prop is None and actionable_pending:
             for p in actionable_pending:
-                if p["id"].lower() in q_low or p["id"] in answer:
+                if p["id"] in answer:
                     target_prop = p
                     break
-            if target_prop is None and wants_action:
-                target_prop = actionable_pending[0]
 
         fields: list[tuple[str, str]] | None = None
         buttons: list[dict[str, Any]] | None = None

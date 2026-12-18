@@ -124,14 +124,17 @@ class FeishuLongConnectionRunner:
     ) -> dict[str, Any]:
         """
         处理飞书卡片按钮点击回调（3 秒内极速响应 toast + 原地卡片更新，耗时修复提交后台线程执行）：
-        - op == "approve": 立即返回「执行中」卡片防双击，后台执行修复+复检后原地回写结果并推完成提示
+        - op == "approve": 立即返回「执行中」卡片防双击，后台执行修复+复检后原地回写结果
         - op == "reject": 立即驳回提案并原地更新为灰色已驳回卡片
+        - op == "toggle_auto": 立即切换 AI 自动自愈开关并原地更新卡片
+        - op == "prune": 立即安全清理已闭环历史记录并原地更新卡片
+        - op == "cancel": 取消变更，原地更新为灰色已取消卡片
         """
         op = str(action_value.get("op") or "").lower()
         rem_id = str(action_value.get("rem_id") or "").strip()
         operator = f"feishu:{operator_open_id or 'sre'}"
 
-        if not rem_id or op not in ("approve", "reject"):
+        if op not in ("approve", "reject", "toggle_auto", "prune", "cancel"):
             return {
                 "toast_type": "warning",
                 "toast_content": "无效的卡片按钮参数",
@@ -142,6 +145,66 @@ class FeishuLongConnectionRunner:
             return {
                 "toast_type": "info",
                 "toast_content": "该操作已受理，请勿重复点击",
+                "card": None,
+            }
+
+        if op == "cancel":
+            label = str(action_value.get("label") or "变更操作")
+            cancel_card = build_feishu_card(
+                f"🚫 已取消 · {label}",
+                "本次操作已取消，未对平台策略或数据产生任何变更。",
+                color="grey",
+                footer_note=f"操作人：{operator}",
+            )
+            return {
+                "toast_type": "info",
+                "toast_content": "已取消操作",
+                "card": cancel_card,
+            }
+
+        if op == "toggle_auto":
+            target_enabled = bool(action_value.get("enabled"))
+            res = self.chatops_router._cmd_toggle_auto(
+                enabled=target_enabled, operator=operator, push_reply=False
+            )
+            card = build_feishu_card(
+                res["title"],
+                res["reply"],
+                color=res.get("color") or ("green" if target_enabled else "orange"),
+                fields=[
+                    ("自动自愈", "✅ 已开启" if target_enabled else "⏸️ 已关闭"),
+                    ("操作方式", "飞书卡片一键确认"),
+                ],
+                footer_note=res.get("footer_note"),
+            )
+            return {
+                "toast_type": "success",
+                "toast_content": "已开启 AI 自动自愈" if target_enabled else "已关闭 AI 自动自愈",
+                "card": card,
+            }
+
+        if op == "prune":
+            days_val = int(action_value.get("days", 7))
+            res = self.chatops_router._cmd_prune(
+                days_arg=str(days_val), operator=operator, push_reply=False
+            )
+            card = build_feishu_card(
+                res["title"],
+                res["reply"],
+                color=res.get("color") or "green",
+                fields=res.get("fields"),
+                footer_note=f"操作人：{operator} ｜ 飞书卡片一键确认",
+            )
+            return {
+                "toast_type": "success" if res["ok"] else "error",
+                "toast_content": f"已完成历史清理（保留 {days_val} 天）" if res["ok"] else "清理失败",
+                "card": card,
+            }
+
+        if not rem_id:
+            return {
+                "toast_type": "warning",
+                "toast_content": "缺少修复提案 ID",
                 "card": None,
             }
 
