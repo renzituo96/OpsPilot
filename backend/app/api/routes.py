@@ -1,8 +1,9 @@
+import json
 import logging
 import time
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Request
 
 from app.agent.orchestrator import DiagnosticAgent
 from app.agent.rag import SOPKnowledgeBase
@@ -12,9 +13,15 @@ from app.db.database import Database
 from app.models import (
     AlertmanagerWebhookPayload,
     ApprovalRequest,
+    ChatOpsCommandRequest,
     PolicyUpdateRequest,
 )
-from app.notify.chatops import ChatOpsNotifier
+from app.notify.chatops import (
+    ChatOpsCommandRouter,
+    ChatOpsNotifier,
+    verify_dingtalk_signature,
+    verify_shared_token,
+)
 from app.remediation.executor import RemediationEngine
 
 logger = logging.getLogger("opspilot.api")
@@ -28,6 +35,7 @@ def build_router(
     agent: DiagnosticAgent,
     remediator: RemediationEngine,
     notifier: ChatOpsNotifier,
+    chatops_router: ChatOpsCommandRouter,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["OpsPilot"])
 
@@ -82,6 +90,15 @@ def build_router(
         result = deduplicator.process_alerts(payload.alerts)
         for inc_id in result.created_incidents:
             background_tasks.add_task(_run_diagnosis_pipeline, inc_id)
+        for inc_id in result.resolved_incidents:
+            inc = db.get_incident(inc_id)
+            if inc:
+                background_tasks.add_task(
+                    notifier.send_resolution_notice,
+                    inc,
+                    "Alertmanager 确认全部关联告警已恢复正常。",
+                    "监控指标已回归正常水位。",
+                )
 
         return {
             "status": "ok",
@@ -297,5 +314,120 @@ def build_router(
             ),
         )
         return {"status": "ok", "retention_days": days, **result}
+
+    # --- 双向 ChatOps 群聊指令回调接口（飞书 / 钉钉 / 企业微信 / 通用开放接口） ---
+
+    @router.post("/chatops/command")
+    def handle_generic_chatops_command(
+        req: ChatOpsCommandRequest,
+        x_opspilot_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """通用双向指令入口（供 Swagger / curl / 自定义机器人直接发消息指挥 AI 修复或清理历史）。"""
+        if not verify_shared_token(x_opspilot_token, cfg.chatops_verify_token):
+            raise HTTPException(status_code=403, detail="ChatOps Token 校验失败")
+        return chatops_router.handle_message(
+            raw_text=req.text, operator=req.operator, push_reply=req.push_reply
+        )
+
+    @router.post("/chatops/feishu")
+    async def handle_feishu_callback(request: Request) -> dict[str, Any]:
+        """
+        飞书事件订阅 HTTP 回调：
+        - 自动响应首次绑定时的 url_verification challenge 校验
+        - 校验 CHATOPS_VERIFY_TOKEN 与 event_id 防重放
+        - 解析群聊消息指令并执行，将结果主动回推飞书群
+        """
+        body = await request.json()
+        if body.get("type") == "url_verification" or "challenge" in body:
+            token = body.get("token")
+            if not verify_shared_token(token, cfg.chatops_verify_token):
+                raise HTTPException(status_code=403, detail="Feishu verification token mismatch")
+            return {"challenge": body.get("challenge", "")}
+
+        header = body.get("header") or {}
+        token = header.get("token") or body.get("token")
+        if not verify_shared_token(token, cfg.chatops_verify_token):
+            raise HTTPException(status_code=403, detail="Feishu verification token mismatch")
+
+        event_id = header.get("event_id") or body.get("uuid")
+        if chatops_router.is_duplicate_event(event_id):
+            return {"status": "duplicate_ignored", "event_id": event_id}
+
+        event = body.get("event") or {}
+        msg = event.get("message") or {}
+        content_raw = msg.get("content") or ""
+        text = content_raw
+        try:
+            parsed = json.loads(content_raw)
+            if isinstance(parsed, dict) and "text" in parsed:
+                text = str(parsed["text"])
+        except Exception:
+            pass
+
+        sender_id = (
+            ((event.get("sender") or {}).get("sender_id") or {}).get("open_id") or "feishu-sre"
+        )
+        res = chatops_router.handle_message(
+            raw_text=text, operator=f"feishu:{sender_id}", push_reply=True
+        )
+        return {"code": 0, "msg": "ok", **res}
+
+    @router.post("/chatops/dingtalk")
+    async def handle_dingtalk_callback(
+        request: Request,
+        timestamp: str | None = Header(default=None),
+        sign: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """
+        钉钉 Outgoing 机器人回调：
+        - 校验标准 HMAC-SHA256 签名（配置 CHATOPS_SIGN_SECRET 时生效）
+        - 直接返回钉钉 Markdown 回复，钉钉群内自动呈现机器人答复
+        """
+        if not verify_dingtalk_signature(timestamp, sign, cfg.chatops_sign_secret):
+            raise HTTPException(status_code=403, detail="DingTalk signature verification failed")
+
+        body = await request.json()
+        msg_id = body.get("msgId")
+        if chatops_router.is_duplicate_event(msg_id):
+            return {"msgtype": "empty"}
+
+        text = ((body.get("text") or {}).get("content")) or ""
+        sender = body.get("senderNick") or body.get("senderStaffId") or "dingtalk-sre"
+        res = chatops_router.handle_message(
+            raw_text=text, operator=f"dingtalk:{sender}", push_reply=False
+        )
+        return {
+            "msgtype": "markdown",
+            "markdown": {
+                "title": res["title"],
+                "text": f"### {res['title']}\n\n{res['reply']}",
+            },
+        }
+
+    @router.post("/chatops/wecom")
+    async def handle_wecom_callback(
+        request: Request,
+        x_opspilot_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """企业微信机器人/网关回调适配器：解析文本指令并回推执行结果。"""
+        body = await request.json()
+        token = x_opspilot_token or body.get("token")
+        if not verify_shared_token(token, cfg.chatops_verify_token):
+            raise HTTPException(status_code=403, detail="WeCom token verification failed")
+
+        msg_id = body.get("MsgId") or body.get("msgid")
+        if chatops_router.is_duplicate_event(msg_id):
+            return {"status": "duplicate_ignored"}
+
+        raw_text_field = body.get("text")
+        text = (
+            body.get("Content")
+            or (raw_text_field.get("content") if isinstance(raw_text_field, dict) else raw_text_field)
+            or ""
+        )
+        sender = body.get("FromUserName") or body.get("operator") or "wecom-sre"
+        return chatops_router.handle_message(
+            raw_text=str(text), operator=f"wecom:{sender}", push_reply=True
+        )
 
     return router

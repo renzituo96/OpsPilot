@@ -18,4 +18,4 @@ dd if=/dev/zero of="${TARGET_FILE}" bs=1M count="${SIZE_MB}" status=none
 
 echo "[Chaos 04] 已生成: ${TARGET_FILE}"
 echo "           约 15~25 秒后将触发 DemoServiceTempDiskHigh 告警。"
-echo "           请在 Grafana (:3000) 观察指标变化，并运行 ops 获取原生清理命令（执行后 5~10 秒自动核销闭环）。"
+echo "           请在 Grafana (:3000) 或飞书/钉钉值班群查看 AI 诊断与自动自愈结果（关闭自愈时可直接在群里回复「执行 <提案ID>」或手动 rm 清理）。"

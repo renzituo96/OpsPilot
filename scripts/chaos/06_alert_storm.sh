@@ -99,7 +99,7 @@ EOF
   done
 
   echo ""
-  echo "[Chaos 06] 20 条风暴告警发送完毕！请在 Grafana (:3000) 或运行 ops stats 查看【告警降噪率】（20 -> 1 = 95%），压测结束可运行 ops resolve <事件ID> 结单。"
+  echo "[Chaos 06] 20 条风暴告警发送完毕！请在 Grafana (:3000) 或值班群查看【告警降噪率】（20 -> 1 = 95%），压测结束可在群里回复「结单 <事件ID>」或「清理历史 0」。"
 else
   echo "[Chaos 06] 启动真实多故障并发演练（CPU + 5xx + 磁盘压力）..."
   bash "${SCRIPT_DIR}/01_cpu_spike.sh" 90

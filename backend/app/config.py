@@ -70,12 +70,21 @@ class Settings:
         default_factory=lambda: int(os.getenv("DATA_RETENTION_DAYS", "30"))
     )
 
-    # ChatOps 通知
+    # ChatOps 双向通知与入站指令安全校验
     chatops_provider: str = field(
         default_factory=lambda: os.getenv("CHATOPS_PROVIDER", "none").strip().lower()
     )
     chatops_webhook_url: str = field(
         default_factory=lambda: os.getenv("CHATOPS_WEBHOOK_URL", "").strip()
+    )
+    chatops_verify_token: str = field(
+        default_factory=lambda: os.getenv("CHATOPS_VERIFY_TOKEN", "").strip()
+    )
+    chatops_sign_secret: str = field(
+        default_factory=lambda: os.getenv("CHATOPS_SIGN_SECRET", "").strip()
+    )
+    host_project_dir: str = field(
+        default_factory=lambda: os.getenv("HOST_PROJECT_DIR", "/opt/opspilot").rstrip("/")
     )
 
     # 基础设施地址与路径

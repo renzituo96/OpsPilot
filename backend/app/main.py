@@ -15,7 +15,7 @@ from app.config import Settings, settings
 from app.core.deduplicator import AlertDeduplicator
 from app.core.metrics import sync_metrics_from_store
 from app.db.database import Database
-from app.notify.chatops import ChatOpsNotifier
+from app.notify.chatops import ChatOpsCommandRouter, ChatOpsNotifier
 from app.remediation.executor import RemediationEngine
 
 logging.basicConfig(
@@ -35,6 +35,9 @@ def create_app(cfg: Settings | None = None, enable_reconciler: bool = True) -> F
     agent = DiagnosticAgent(cfg=active_cfg, toolset=toolset)
     remediator = RemediationEngine(db=db, cfg=active_cfg)
     notifier = ChatOpsNotifier(cfg=active_cfg)
+    chatops_router = ChatOpsCommandRouter(
+        cfg=active_cfg, db=db, remediator=remediator, notifier=notifier
+    )
 
     stop_event = threading.Event()
 
@@ -43,16 +46,37 @@ def create_app(cfg: Settings | None = None, enable_reconciler: bool = True) -> F
         retention_days = max(1, active_cfg.data_retention_days)
         last_prune_ts = 0.0
         logger.info(
-            "Auto-Verify Reconciler started (interval=%ds, retention=%dd)",
+            "Background controller started (interval=%ds, retention=%dd, kb_autowatch=on)",
             interval,
             retention_days,
         )
         while not stop_event.wait(interval):
+            # 1) 自动感知原生修复命令并复检核销 + 推送恢复闭环通知
             verified = remediator.reconcile_pending_proposals()
             if verified:
                 logger.info("Auto-Verify Reconciler 自动核销闭环提案: %s", verified)
+                for rem_id in verified:
+                    rem = db.get_remediation(rem_id)
+                    if rem:
+                        inc = db.get_incident(rem["incident_id"])
+                        if inc:
+                            notifier.send_resolution_notice(
+                                inc,
+                                rem.get("execution_output") or "后台自动感知原生修复生效并完成复检。",
+                                rem.get("post_check_detail") or "",
+                            )
 
-            # 每 6 小时自动执行一次超期已闭环数据淘汰（TTL 生命周期治理）
+            # 2) 自动监听 knowledge_base/*.md 文件改动并热重载（无需手动敲重载命令）
+            reloaded = kb.reload_if_changed()
+            if reloaded:
+                logger.info("SOP 知识库文件变动，已自动热重载 %d 篇手册", reloaded["count"])
+                db.add_audit_log(
+                    actor="system",
+                    event_type="kb_auto_reloaded",
+                    detail=f"检测到 knowledge_base/*.md 文件变化，自动热重载 {reloaded['count']} 篇 SOP：{', '.join(reloaded['files'])}",
+                )
+
+            # 3) 每 6 小时自动执行一次超期已闭环数据淘汰（TTL 生命周期治理）
             now = time.time()
             if now - last_prune_ts >= 6 * 3600:
                 last_prune_ts = now
@@ -75,8 +99,8 @@ def create_app(cfg: Settings | None = None, enable_reconciler: bool = True) -> F
 
     application = FastAPI(
         title="OpsPilot AIOps API",
-        description="企业级云原生智能告警降噪与 AI 自动排障平台后端 API（配合 Grafana 监控大盘与 ops 命令行使用）",
-        version="2.1.0",
+        description="企业级云原生智能告警降噪与 AI 自动排障平台后端 API（配合 Grafana 大盘与飞书/钉钉/企微双向 ChatOps 使用）",
+        version="2.2.0",
         lifespan=lifespan,
     )
 
@@ -96,6 +120,7 @@ def create_app(cfg: Settings | None = None, enable_reconciler: bool = True) -> F
         agent=agent,
         remediator=remediator,
         notifier=notifier,
+        chatops_router=chatops_router,
     )
     application.include_router(api_router)
 
@@ -103,12 +128,17 @@ def create_app(cfg: Settings | None = None, enable_reconciler: bool = True) -> F
     def root_index():
         return {
             "service": "OpsPilot AIOps Backend",
-            "version": "2.0.0",
+            "version": "2.2.0",
             "grafana_dashboard": "http://<server-ip>:3000",
             "swagger_docs": "/docs",
             "health": "/health",
             "metrics": "/metrics",
-            "cli_hint": "ops help",
+            "chatops_endpoints": [
+                "/api/v1/chatops/feishu",
+                "/api/v1/chatops/dingtalk",
+                "/api/v1/chatops/wecom",
+                "/api/v1/chatops/command",
+            ],
         }
 
     @application.get("/health")

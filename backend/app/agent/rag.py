@@ -62,8 +62,28 @@ class SOPKnowledgeBase:
         self._docs: list[SOPDocument] = []
         self._idf: dict[str, float] = {}
         self._avgdl: float = 1.0
+        self._snapshot: tuple[tuple[str, int, int], ...] = ()
         self.last_loaded_at: float = 0.0
         self.reload()
+
+    def _compute_snapshot(self) -> tuple[tuple[str, int, int], ...]:
+        if not self.kb_dir.exists():
+            return ()
+        items: list[tuple[str, int, int]] = []
+        for md_file in sorted(self.kb_dir.glob("*.md")):
+            try:
+                st = md_file.stat()
+                items.append((md_file.name, st.st_mtime_ns, st.st_size))
+            except OSError:
+                continue
+        return tuple(items)
+
+    def reload_if_changed(self) -> dict[str, Any] | None:
+        """检测 knowledge_base/*.md 文件新增/修改/删除并自动热重载，无需手动敲命令。"""
+        current = self._compute_snapshot()
+        if current != self._snapshot:
+            return self.reload()
+        return None
 
     def reload(self) -> dict[str, Any]:
         docs: list[SOPDocument] = []
@@ -117,6 +137,7 @@ class SOPKnowledgeBase:
             self._docs = docs
             self._idf = idf
             self._avgdl = max(avgdl, 1.0)
+            self._snapshot = self._compute_snapshot()
             self.last_loaded_at = time.time()
 
         return {

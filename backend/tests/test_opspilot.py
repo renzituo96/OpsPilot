@@ -525,3 +525,168 @@ def test_auto_remediate_whitelisted_container_restart_and_block_unmanaged(tmp_pa
     assert "prod-mysql" not in restarted_targets
     assert d2["incident"]["status"] == "awaiting_approval"
     assert d2["remediations"][0]["status"] == "pending_approval"
+
+
+def test_chatops_remote_approve_and_prune_via_command(tmp_path: Path):
+    """验证通过群聊消息远程指挥 AI 执行安全修复与清理已闭环历史，并校验 Token 权限。"""
+    kb_dir = Path(__file__).resolve().parents[2] / "knowledge_base"
+    chaos_dir = tmp_path / "chaos_disk"
+    chaos_dir.mkdir(parents=True, exist_ok=True)
+    cfg = Settings(
+        llm_mode="mock",
+        llm_api_key="",
+        database_path=tmp_path / "test_chatops.db",
+        knowledge_base_dir=kb_dir,
+        chaos_disk_dir=chaos_dir,
+        prometheus_url="http://127.0.0.1:19999",
+        demo_service_url="http://127.0.0.1:19998",
+        auto_remediate_l1=False,
+        chatops_verify_token="secret-token-123",
+        post_check_delay_seconds=0,
+    )
+    app = create_app(cfg, enable_reconciler=False)
+    client = TestClient(app)
+
+    # 1) 错误 Token 必须被 403 拦截
+    bad = client.post(
+        "/api/v1/chatops/command",
+        json={"text": "状态"},
+        headers={"X-OpsPilot-Token": "wrong-token"},
+    )
+    assert bad.status_code == 403
+
+    # 2) 制造磁盘告警并由群消息「执行 REM-xxx」远程触发 AI 修复 + 自动复检闭环
+    log_file = chaos_dir / "chatops_test.log"
+    log_file.write_bytes(b"0" * (1024 * 1024))
+    r_alert = client.post(
+        "/api/v1/alerts/webhook",
+        json={
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {"alertname": "DemoServiceTempDiskHigh", "service": "demo-service", "category": "disk"},
+                    "fingerprint": "fp-chatops-disk",
+                }
+            ],
+        },
+    )
+    inc_id = r_alert.json()["created_incidents"][0]
+    rem_id = client.get(f"/api/v1/incidents/{inc_id}").json()["remediations"][0]["id"]
+
+    exec_resp = client.post(
+        "/api/v1/chatops/command",
+        json={"text": f"执行 {rem_id}", "operator": "feishu:ou_alice"},
+        headers={"X-OpsPilot-Token": "secret-token-123"},
+    )
+    assert exec_resp.status_code == 200
+    body = exec_resp.json()
+    assert body["ok"] is True
+    assert body["remediation"]["status"] == "succeeded"
+    assert body["incident"]["status"] == "resolved"
+    assert not log_file.exists()
+
+    # 3) 群消息「清理历史 0」安全清理已闭环记录
+    prune_resp = client.post(
+        "/api/v1/chatops/command",
+        json={"text": "清理历史 0", "operator": "feishu:ou_alice"},
+        headers={"X-OpsPilot-Token": "secret-token-123"},
+    )
+    assert prune_resp.status_code == 200
+    assert prune_resp.json()["deleted_incidents"] == 1
+    assert client.get(f"/api/v1/incidents/{inc_id}").status_code == 404
+
+
+def test_chatops_feishu_challenge_and_dedup(tmp_path: Path):
+    """验证飞书 url_verification 握手、@提及消息解析及 event_id 幂等防重放。"""
+    kb_dir = Path(__file__).resolve().parents[2] / "knowledge_base"
+    cfg = Settings(
+        llm_mode="mock",
+        database_path=tmp_path / "test_feishu.db",
+        knowledge_base_dir=kb_dir,
+        chaos_disk_dir=tmp_path / "chaos",
+        chatops_verify_token="feishu-tok",
+    )
+    app = create_app(cfg, enable_reconciler=False)
+    client = TestClient(app)
+
+    ch = client.post(
+        "/api/v1/chatops/feishu",
+        json={"type": "url_verification", "token": "feishu-tok", "challenge": "abc-xyz"},
+    )
+    assert ch.status_code == 200
+    assert ch.json() == {"challenge": "abc-xyz"}
+
+    event_payload = {
+        "header": {"event_id": "evt-001", "token": "feishu-tok"},
+        "event": {
+            "sender": {"sender_id": {"open_id": "ou_123"}},
+            "message": {"content": '{"text": "@_user_1 状态"}'},
+        },
+    }
+    first = client.post("/api/v1/chatops/feishu", json=event_payload)
+    assert first.status_code == 200
+    assert first.json()["ok"] is True
+    assert "告警降噪率" in first.json()["reply"]
+
+    dup = client.post("/api/v1/chatops/feishu", json=event_payload)
+    assert dup.status_code == 200
+    assert dup.json()["status"] == "duplicate_ignored"
+
+
+def test_chatops_dingtalk_hmac_signature_and_reply(tmp_path: Path):
+    """验证钉钉 Outgoing HMAC-SHA256 签名校验及 Markdown 直接回复格式。"""
+    import base64
+    import hashlib
+    import hmac
+    import time
+
+    kb_dir = Path(__file__).resolve().parents[2] / "knowledge_base"
+    cfg = Settings(
+        llm_mode="mock",
+        database_path=tmp_path / "test_dingtalk.db",
+        knowledge_base_dir=kb_dir,
+        chaos_disk_dir=tmp_path / "chaos",
+        chatops_sign_secret="SEC_test_secret_888",
+    )
+    app = create_app(cfg, enable_reconciler=False)
+    client = TestClient(app)
+
+    ts = str(int(time.time() * 1000))
+    bad = client.post(
+        "/api/v1/chatops/dingtalk",
+        json={"msgId": "dt-1", "text": {"content": " 帮助 "}},
+        headers={"timestamp": ts, "sign": "invalid-sign"},
+    )
+    assert bad.status_code == 403
+
+    digest = hmac.new(
+        b"SEC_test_secret_888", f"{ts}\nSEC_test_secret_888".encode("utf-8"), hashlib.sha256
+    ).digest()
+    valid_sign = base64.b64encode(digest).decode("utf-8")
+
+    ok = client.post(
+        "/api/v1/chatops/dingtalk",
+        json={"msgId": "dt-2", "senderNick": "张三", "text": {"content": "@OpsPilot 帮助"}},
+        headers={"timestamp": ts, "sign": valid_sign},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["msgtype"] == "markdown"
+    assert "清理历史" in ok.json()["markdown"]["text"]
+
+
+def test_sop_knowledge_base_auto_file_watcher(tmp_path: Path):
+    """验证新增或修改 SOP Markdown 文件后 reload_if_changed 自动感知并热重载。"""
+    kb_dir = tmp_path / "kb"
+    kb_dir.mkdir()
+    (kb_dir / "01_test.md").write_text("# SOP-01\n- 故障类别：`cpu`\nCPU 飙升", encoding="utf-8")
+
+    kb = SOPKnowledgeBase(kb_dir)
+    assert len(kb.list_documents()) == 1
+    assert kb.reload_if_changed() is None
+
+    (kb_dir / "02_redis.md").write_text("# SOP-02\n- 故障类别：`redis`\nRedis 超时", encoding="utf-8")
+    reloaded = kb.reload_if_changed()
+    assert reloaded is not None
+    assert reloaded["count"] == 2
+    assert kb.search("Redis 超时")[0]["filename"] == "02_redis.md"

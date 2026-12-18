@@ -59,3 +59,9 @@ class ApprovalRequest(BaseModel):
 class PolicyUpdateRequest(BaseModel):
     auto_remediate_l1: bool | None = None
     l1_auto_actions: list[str] | None = None
+
+
+class ChatOpsCommandRequest(BaseModel):
+    text: str
+    operator: str = "chatops-sre"
+    push_reply: bool = False

@@ -10,4 +10,4 @@ CONTAINER_NAME="${CONTAINER_NAME:-opspilot-demo-service}"
 echo "[Chaos 05] 正在停止业务容器 ${CONTAINER_NAME}，模拟服务宕机..."
 docker stop "${CONTAINER_NAME}" >/dev/null
 echo "[Chaos 05] 容器已停止！约 15~25 秒后将触发 DemoServiceDown 严重告警。"
-echo "           请在 Grafana (:3000) 观察告警，并运行 ops 查看 AI 诊断与原生 docker restart 命令（执行后自动核销并统计 MTTR）。"
+echo "           请在 Grafana (:3000) 或飞书/钉钉值班群查看 AI 诊断与自愈闭环（关闭自愈时可在群里回复「执行 <提案ID>」远程拉起，或手动 docker restart）。"
