@@ -34,10 +34,7 @@ scrape_configs:
     static_configs:
       - targets: ["cadvisor:8080"]
 
-  # 1) HTTP 外部黑盒探活（严格校验 HTTP 200~299 与接口耗时）
-  # 注意：接入自有业务时切勿盲目照抄 /health！请先确认所填路径真实返回 HTTP 200
-  # （前端填 http://容器:80/；后端填 /health、/actuator/health 或任意免登录轻量只读 GET 接口）。
-  # 修改后执行 curl -X POST http://127.0.0.1:9090/-/reload 零停机热加载。
+  # 1) HTTP 探活：填写业务任意一个免登录且返回 HTTP 200 的页面或 GET 接口，修改后 POST /-/reload 热加载
   - job_name: "blackbox-http"
     metrics_path: /probe
     params:

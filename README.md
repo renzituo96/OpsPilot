@@ -95,21 +95,19 @@ docker network connect opspilot_opspilot-net my-web-app
 
 ### 2. 在 `prometheus.yml` 追加探活目标并热重载
 
-打开 `deploy/prometheus/prometheus.yml`，按业务类型填写探测目标（通用告警规则 `ServiceProbeFailed` / `ServiceSlowResponse` / `ContainerHighCPU` / `ContainerHighMemory` / `ContainerOOMKilled` 均已内置，**无需手写重复规则**）：
+打开 `deploy/prometheus/prometheus.yml`，按下面两条规则填写目标（内置告警规则自动生效，无需手写）：
 
-> **避坑提醒（必看）**：`blackbox-http` 使用严格 `http_2xx` 校验，**只有返回 HTTP `200~299` 才算在线，切勿给所有服务都照抄 `/health`**！
-> - **前端 / 有健康接口的 HTTP 服务**：填返回 `200` 的路径（如 `http://my-web:80/`、`http://my-api:8080/health` 或 `/actuator/health`）。
-> - **无 `/health` 且根路径返回 `404/401` 的后端**：改填任意免登录轻量只读 GET 接口（如字典/分类/版本号接口），或改走下方 `blackbox-tcp` 探测端口。
-> - **MySQL / Redis / MQ 等非 HTTP 中间件**：必须走 `blackbox-tcp`（`module: [tcp_connect]`），只填 `容器名:端口`（如 `my-mysql:3306`）。
+- **HTTP 业务**（`blackbox-http`）：填业务**任意一个免登录、返回 HTTP `200` 的页面或 API 地址**（如首页 `/`、`/health` 或任意公开 GET 接口）。
+- **MySQL / Redis 等非 HTTP 服务**（`blackbox-tcp`）：直接填 **`容器名:端口`**（如 `my-mysql:3306`）。
 
 ```yaml
-# 1) HTTP 服务（追加到 blackbox-http 的 static_configs 下，须确保该路径返回 HTTP 200）
+# 1) HTTP 服务（追加到 blackbox-http 下，填任意返回 200 的页面或 GET 接口）
       - targets: ["http://my-web:80/"]
         labels: { service: "my-web", container: "my-web", env: "production" }
-      - targets: ["http://my-api:8080/health"]      # 若无 /health，改为实际返回 200 的轻量 GET 接口
+      - targets: ["http://my-api:8080/api/xxx"]
         labels: { service: "my-api", container: "my-api", env: "production" }
 
-# 2) MySQL / Redis 等 TCP 服务（取消 prometheus.yml 中 blackbox-tcp 注释并填写 容器名:端口）
+# 2) MySQL / Redis 等 TCP 服务（取消 blackbox-tcp 注释，直接填 容器名:端口）
       - targets: ["my-mysql:3306"]
         labels: { service: "my-mysql", container: "my-mysql", env: "production" }
 ```
