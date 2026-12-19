@@ -6,7 +6,7 @@
 [![Grafana 11](https://img.shields.io/badge/Dashboard-Grafana%2011-F46800.svg)](#)
 [![Prometheus](https://img.shields.io/badge/Metrics-Prometheus%20%2B%20Alertmanager-E6522C.svg)](#)
 
-纯净、轻量的云原生 SRE + AIOps 开源平台（**全栈 7 个纯基础设施容器，无冗余测试服务，2 核 2G 云服务器常驻约 400MB 内存，无需 GPU**）：基于 `Prometheus + Alertmanager + Grafana + Blackbox Exporter + cAdvisor + Node Exporter`，结合 **AI 只读取证 Agent + 自动监听 SOP 知识库 + 飞书长连接双轨 ChatOps**，开箱即接自有真实业务。
+纯净、轻量的云原生 SRE + AIOps 开源平台：基于 `Prometheus + Alertmanager + Grafana + Blackbox Exporter + cAdvisor + Node Exporter`，结合 **AI 只读取证 Agent + 自动监听 SOP 知识库 + 飞书长连接双轨 ChatOps**，开箱即接自有真实业务。
 
 ```mermaid
 flowchart LR
@@ -21,24 +21,28 @@ flowchart LR
 ```
 
 ### 核心特性
+
 - **纯净开箱即用**：一键拉起 7 个纯生产监控与 AIOps 容器（零测试靶机占位），Grafana 自动装配 2 张通用大盘，预装 `Blackbox Exporter` 零代码探测任意业务。
 - **防幻觉只读取证**：告警经指纹去重 + 120s 窗口聚合后，AI 通过 4 类只读 L0 工具核验真实 Prometheus 指标、容器状态、脱敏日志与 SOP 手册后输出根因；兼容任意 OpenAI 协议模型，无 Key 自动降级零成本 `mock` 真取证模式。
 - **双轨安全 ChatOps**：飞书企业自建应用 **WebSocket 长连接**（无需公网域名/回调端口），日常自然语言随便问（只读查真数据）；涉及重启容器、开关自愈、清理历史记录等变更自动弹出带二次确认的**飞书交互卡片按钮**，点击即安全执行并原地刷新结果。
-- **白名单容器自愈 + 原生核销**：仅允许对 `.env` 中 `MANAGED_CONTAINERS` 明确托管的无状态容器执行受控重启（受白名单 + 300s 冷却 + 3次/h 熔断保护；宿主机/磁盘/数据库永不自动变更）；亲手执行 `docker restart` 后，后台巡检器 5~10 秒内自动复检闭环并统计 MTTR。
+- **白名单容器自愈 + 原生核销**：仅允许对 `.env` 中 `MANAGED_CONTAINERS` 明确托管的无状态容器执行受控重启（受白名单 + 300s 冷却 + 3次/h 熔断保护；宿主机/磁盘/数据库永不自动变更）；亲手执行 `docker restart` 后，后台巡检器 5\~10 秒内自动复检闭环并统计 MTTR。
 - **自动知识库与数据治理**：`knowledge_base/*.md` 修改后 5 秒自动热重载；`DATA_RETENTION_DAYS=30` 自动淘汰超期已闭环记录并 `VACUUM` 压缩 SQLite，亦支持在群里随时发 `清理历史 7`（或 `0`）安全清理。
 
----
+***
 
-## 一、3 步快速部署（推荐 Linux 2C2G+，已装 Docker）
+## 一、快速开始
 
-> **国内云服务器建议**：在 `/etc/docker/daemon.json` 配置镜像加速（如 `https://docker.m.daocloud.io`）与容器日志轮转（`max-size: 20m, max-file: 3`）；若 2G 机器无 Swap，建议先加 2G Swap：`fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile`。
+> **环境要求：需提前安装dokcer**
 
 ### 1. 克隆项目并配置 `.env`
+
 ```bash
 git clone https://github.com/renzituo96/OpsPilot.git /opt/opspilot
 cd /opt/opspilot && cp .env.example .env && chmod 600 .env
 ```
+
 按需编辑 `.env`（常用项均已留空直接填写即可；**全部留空也能以零成本 `mock` 模式正常启动**）：
+
 ```ini
 # 1) 接入大模型（DeepSeek / 通义千问 / 智谱等 OpenAI 兼容接口；填上 Key 即自动启用）
 LLM_BASE_URL=https://api.deepseek.com/v1
@@ -52,41 +56,47 @@ FEISHU_APP_SECRET=你的AppSecret
 # 3) 按需填写允许自动重启的无状态业务容器名（数据库切勿填入）
 MANAGED_CONTAINERS=
 ```
+
 > 国内服务器如拉取镜像超时，取消 `.env` 底部「2.4 国内云服务器镜像加速覆盖」几行 `#` 注释即可。
 
 ### 2. 一键启动全部 7 个容器
+
 ```bash
 docker compose up -d --build
 docker compose ps
 curl -s http://127.0.0.1:8000/health
 ```
 
-| 服务 | 访问地址 | 默认凭据 / 说明 |
-| :--- | :--- | :--- |
-| **Grafana 监控与 AIOps 大盘** | `http://<服务器IP>:3000` | `admin` / `opspilot123`（可在 `.env` 修改） |
-| **OpsPilot API & Swagger** | `http://<服务器IP>:8000/docs` | 全套 REST 接口与调试界面 |
-| **Prometheus / Alertmanager** | `:9090` / `:9093` | 采集目标、告警规则与推送状态 |
+| 服务                            | 访问地址                       | 默认凭据 / 说明                             |
+| :---------------------------- | :------------------------- | :------------------------------------ |
+| **Grafana 监控与 AIOps 大盘**      | `http://<服务器IP>:3000`      | `admin` / `opspilot123`（可在 `.env` 修改） |
+| **OpsPilot API & Swagger**    | `http://<服务器IP>:8000/docs` | 全套 REST 接口与调试界面                       |
+| **Prometheus / Alertmanager** | `:9090` / `:9093`          | 采集目标、告警规则与推送状态                        |
 
 ### 3. （可选）2 分钟绑定飞书双向长连接
+
 1. 打开 [飞书开放平台](https://open.feishu.cn/app) 创建企业自建应用 → 开启 **「机器人」** 能力 → 开通权限：`im:message`、`im:message:send_as_bot`、`im:message.group_at_msg:readonly`（私聊加 `im:message.p2p_msg:readonly`）。
 2. 将 `App ID` / `App Secret` 填入 `.env` 并启动后端，然后回到飞书 **「事件与回调」**：
    - **事件配置**：选 **使用长连接接收事件** 保存 → 添加 `接收消息 v2.0 (im.message.receive_v1)`。
    - **回调配置**：选 **使用长连接接收回调** 保存 → 添加 `卡片回传交互 (card.action.trigger)`。
 3. 发布版本并把机器人拉进值班群，群里发一句 **`@机器人 在吗`** 即自动永久绑定该群为默认推送目标。
 
----
+***
 
 ## 二、3 步零代码接入自有业务（不改一行业务源码）
 
 依托已预装的 **`Blackbox Exporter`**（外部探测 HTTP/TCP 存活、状态码与耗时）+ **`cAdvisor`**（宿主机全部 Docker 容器 CPU/内存/OOM 与标准输出日志），任何旧业务均无需修改代码：
 
 ### 1. 将已有业务容器加入同一网络（跨主机业务可跳过）
+
 ```bash
 docker network connect opspilot_opspilot-net my-web-app
 ```
 
 ### 2. 在 `prometheus.yml` 追加探活目标并热重载
+
 打开 `deploy/prometheus/prometheus.yml`，在 `blackbox-http` 的 `static_configs:` 下新增你的业务地址（通用告警规则 `ServiceProbeFailed` / `ServiceSlowResponse` / `ContainerHighCPU` / `ContainerHighMemory` / `ContainerOOMKilled` 均已内置，**无需手写重复规则**；TCP 端口探测改为 `module: [tcp_connect]` 即可）：
+
 ```yaml
       - targets: ["http://my-web-app:8080/health"]
         labels:
@@ -94,26 +104,31 @@ docker network connect opspilot_opspilot-net my-web-app
           container: "my-web-app"
           env: "production"
 ```
+
 执行零停机热加载：
+
 ```bash
 curl -X POST http://127.0.0.1:9090/-/reload
 ```
 
 ### 3. 按需配置白名单与专属业务 SOP
+
 - **托管容器白名单**：仅将**无状态应用容器**填入 `.env` 的 `MANAGED_CONTAINERS=my-web-app,my-api` 后执行 `docker compose up -d opspilot-backend`；**MySQL/Redis 等有状态数据库不要加入白名单**，始终保持人工处理。
 - **专属业务 SOP（可选）**：在 `knowledge_base/` 新增 `06_my_web_app.md` 写明排查规范，**保存后 5 秒自动热重载**（无需重启）。
 - 完整多场景接入（TCP/跨主机）、SOP 编写技巧与自愈护栏调优详见 **[平台接入与进阶配置指南](docs/平台接入与进阶配置指南.md)**。
 
----
+***
 
 ## 三、群聊交互与日常维护
 
 ### 飞书群聊交互速查（`@机器人` 或私聊）
+
 - **自然语言直接问（只读核验）**：`你是谁`、`看看服务器现在负载和容器正常吗`、`最近一次故障什么原因`、`遇到 OOM 怎么查`
 - **口语发起变更（秒弹确认按钮）**：`帮我把刚才那个故障修了吧`、`帮我关闭自愈功能`、`帮我清理 7 天前的历史记录`
 - **快捷指令**：`状态` ｜ `活跃` ｜ `详情 <事件ID>` ｜ `审计` ｜ `执行 <提案ID>` ｜ `驳回 <提案ID>` ｜ `结单 <事件ID>` ｜ `开启自愈` / `关闭自愈` ｜ `清理历史 7`（或 `0`）｜ `绑定本群`
 
 ### 常用维护与测试命令
+
 ```bash
 # 一键清理 7 天前已闭环历史记录并压缩 SQLite（保留活跃故障；days=0 清空全部已闭环历史）
 curl -X POST "http://127.0.0.1:8000/api/v1/maintenance/prune?days=7"
@@ -126,12 +141,9 @@ curl -X POST http://127.0.0.1:9090/-/reload
 cd backend && PYTHONPATH=. pytest -v tests/test_opspilot.py
 ```
 
----
+***
 
 ## 四、项目结构与配套文档
-
-- **[平台接入与进阶配置指南](docs/平台接入与进阶配置指南.md)**：业务接入后的完整实操教程（HTTP/TCP/跨主机接入、手把手搭建 SOP 知识库与 BM25 命中技巧、容器白名单自愈与冷却/熔断调优、告警防抖与 FAQ）。
-- **[原生 Linux 与生产排障实战手册](docs/原生Linux与生产排障实战手册.md)**：面向日常学习与真实值班的纯原生 SRE 内功指南（宿主机 60 秒体检、`journalctl`/Docker 日志检索与安全 `truncate` 清理、CPU/OOM/磁盘/5xx/宕机/网络 6 大故障纯手工排查 SOP 与高频命令口袋表）。
 
 ```text
 OpsPilot/
