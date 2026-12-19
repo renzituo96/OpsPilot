@@ -38,6 +38,7 @@ services:
     image: ${GRAFANA_IMAGE:-grafana/grafana:11.4.0}
     container_name: opspilot-grafana
     restart: unless-stopped
+    # 指标磁盘上限256m
     mem_limit: 256m
     ports:
       - "3000:3000"
