@@ -99,6 +99,8 @@ class Settings:
     chatops_webhook_url: str = field(default_factory=lambda: _env_str("CHATOPS_WEBHOOK_URL", ""))
     chatops_verify_token: str = field(default_factory=lambda: _env_str("CHATOPS_VERIFY_TOKEN", ""))
     chatops_sign_secret: str = field(default_factory=lambda: _env_str("CHATOPS_SIGN_SECRET", ""))
+    # 可选管理写接口鉴权密钥（留空则免鉴权；设置后 /policy、/approve、/prune 等写接口须携带 X-OpsPilot-Token）
+    api_admin_token: str = field(default_factory=lambda: _env_str("API_ADMIN_TOKEN", ""))
 
     # 飞书自建应用机器人长连接（WebSocket，无需公网域名与回调地址，统一收指令 + 卡片按钮 + 主动发卡片）
     feishu_app_id: str = field(default_factory=lambda: _env_str("FEISHU_APP_ID", ""))

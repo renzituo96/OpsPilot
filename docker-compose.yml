@@ -24,6 +24,12 @@ services:
       - ./data/opspilot:/app/data
     depends_on:
       - prometheus
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     networks:
       - opspilot-net
 
@@ -60,7 +66,7 @@ services:
     restart: unless-stopped
     mem_limit: 256m
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
@@ -80,7 +86,7 @@ services:
     restart: unless-stopped
     mem_limit: 96m
     ports:
-      - "9093:9093"
+      - "127.0.0.1:9093:9093"
     command:
       - "--config.file=/etc/alertmanager/alertmanager.yml"
       - "--storage.path=/alertmanager"
@@ -119,6 +125,7 @@ services:
       - "--housekeeping_interval=15s"
       - "--docker_only=true"
       - "--store_container_labels=false"
+      - "--disable_metrics=disk,diskIO,advtcp,cpu_topology,cpuset,hugetlb,memory_numa,process,referenced_memory,resctrl,sched,tcp,udp"
     volumes:
       - /:/rootfs:ro
       - /var/run:/var/run:ro

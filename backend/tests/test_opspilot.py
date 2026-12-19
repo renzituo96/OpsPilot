@@ -1110,3 +1110,127 @@ def test_auto_remediate_policy_persists_across_restart_and_metrics(tmp_path: Pat
     assert r_on.status_code == 200 and r_on.json()["ok"] is True
     assert app2.state.db.get_state("auto_remediate_l1") == "true"
     assert "opspilot_auto_remediate_enabled 1.0" in client2.get("/metrics").text
+
+
+def test_api_admin_token_guards_write_endpoints(tmp_path: Path):
+    """验证配置 API_ADMIN_TOKEN 后，读接口开放而全部写接口强制校验 X-OpsPilot-Token。"""
+    cfg = _base_cfg(tmp_path, "admin_token", api_admin_token="secret-admin-2026")
+    app = create_app(cfg, enable_reconciler=False)
+    client = TestClient(app)
+
+    r_get = client.get("/api/v1/policy")
+    assert r_get.status_code == 200 and r_get.json()["admin_token_required"] is True
+
+    # 无 Token 或错误 Token 拒绝
+    assert client.put("/api/v1/policy", json={"auto_remediate_l1": False}).status_code == 403
+    assert (
+        client.put(
+            "/api/v1/policy",
+            json={"auto_remediate_l1": False},
+            headers={"X-OpsPilot-Token": "wrong"},
+        ).status_code
+        == 403
+    )
+    assert client.post("/api/v1/maintenance/prune?days=7").status_code == 403
+    assert client.post("/api/v1/knowledge-base/reload").status_code == 403
+
+    # 正确 Token 放行
+    ok_headers = {"X-OpsPilot-Token": "secret-admin-2026"}
+    r_ok = client.put("/api/v1/policy", json={"auto_remediate_l1": False}, headers=ok_headers)
+    assert r_ok.status_code == 200 and r_ok.json()["auto_remediate_l1"] is False
+    assert client.post("/api/v1/maintenance/prune?days=7", headers=ok_headers).status_code == 200
+    assert client.post("/api/v1/knowledge-base/reload", headers=ok_headers).status_code == 200
+
+
+def test_llm_diagnosis_single_turn_with_parallel_prefetch(tmp_path: Path):
+    """验证 LLM 模式会先并发预采集 L0 证据注入首轮 Prompt，实现 1 轮直出报告并保留完整 tool_traces。"""
+    cfg = _base_cfg(
+        tmp_path,
+        "llm_prefetch",
+        llm_mode="llm",
+        llm_api_key="sk-mock-key",
+        llm_model="mock-fast-llm",
+    )
+    app = create_app(cfg, enable_reconciler=False)
+    fake_docker, _, _ = _make_fake_docker(running=False, status="exited")
+    app.state.remediator._docker_client = fake_docker
+    app.state.kb.reload()
+
+    llm_calls: list[list[dict]] = []
+
+    class _FakeResp:
+        def __init__(self, content: str):
+            msg = MagicMock()
+            msg.tool_calls = None
+            msg.content = content
+            choice = MagicMock()
+            choice.message = msg
+            self.choices = [choice]
+
+    class _FakeOpenAI:
+        def __init__(self):
+            self.chat = MagicMock()
+            self.chat.completions = MagicMock()
+            self.chat.completions.create.side_effect = self._create
+
+        def _create(self, **kwargs):
+            llm_calls.append(kwargs["messages"])
+            return _FakeResp(
+                json.dumps(
+                    {
+                        "summary": "order-api 容器已退出导致黑盒探活失败",
+                        "root_cause": "基于并发预采集的 Docker 状态与 SOP，容器已停止运行",
+                        "impact": "order-api 外部接口不可用",
+                        "confidence": 0.93,
+                        "evidence": ["Docker status=exited"],
+                        "matched_sops": [],
+                        "recommended_action": "restart_container",
+                        "recommended_target": "order-api",
+                        "risk_level": "L2",
+                        "action_reason": "重启无状态容器恢复服务",
+                        "manual_steps": ["复查容器退出日志"],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+
+    agent = app.state.db  # just ensure app created
+    assert agent is not None
+    # 通过 API 注入告警触发完整诊断链路，拦截 OpenAI 客户端
+    with patch("app.agent.orchestrator.DiagnosticAgent._create_openai_client", return_value=_FakeOpenAI()):
+        client = TestClient(app)
+        r = client.post(
+            "/api/v1/alerts/webhook",
+            json={
+                "status": "firing",
+                "alerts": [
+                    {
+                        "status": "firing",
+                        "labels": {
+                            "alertname": "ServiceProbeFailed",
+                            "service": "order-api",
+                            "container": "order-api",
+                            "severity": "critical",
+                        },
+                        "fingerprint": "fp-prefetch-1",
+                    }
+                ],
+            },
+        )
+        assert r.status_code == 200
+        inc_id = r.json()["created_incidents"][0]
+        detail = client.get(f"/api/v1/incidents/{inc_id}").json()["incident"]
+
+    assert len(llm_calls) == 1  # 并发预取证使 LLM 仅需 1 轮调用即产出报告
+    user_prompt = llm_calls[0][1]["content"]
+    assert "并发预采集的真实 L0 只读证据" in user_prompt
+    assert "search_sop_knowledge" in user_prompt
+    diag = detail["diagnosis"]
+    assert diag["engine_mode"] == "llm"
+    assert len(diag["tool_traces"]) == 4
+    assert [t["tool"] for t in diag["tool_traces"]] == [
+        "search_sop_knowledge",
+        "get_container_status",
+        "get_container_logs",
+        "query_prometheus",
+    ]

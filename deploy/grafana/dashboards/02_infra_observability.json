@@ -4,9 +4,19 @@
   "tags": ["opspilot", "prometheus", "infra", "sre"],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 3,
+  "version": 4,
   "refresh": "5s",
   "time": { "from": "now-30m", "to": "now" },
+  "links": [
+    {
+      "title": "← 返回：AIOps 告警降噪与自愈总览",
+      "type": "link",
+      "url": "/d/opspilot-aiops-overview",
+      "icon": "dashboard",
+      "targetBlank": false,
+      "keepTime": false
+    }
+  ],
   "panels": [
     {
       "id": 1,

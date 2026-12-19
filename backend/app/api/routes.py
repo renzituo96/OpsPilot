@@ -38,6 +38,14 @@ def build_router(
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["OpsPilot"])
 
+    def _require_admin_token(token: str | None) -> None:
+        """若配置了 API_ADMIN_TOKEN，则所有写操作与控制类接口强制校验 X-OpsPilot-Token。"""
+        if not verify_shared_token(token, cfg.api_admin_token):
+            raise HTTPException(
+                status_code=403,
+                detail="管理接口鉴权失败：请在请求头提供正确的 X-OpsPilot-Token",
+            )
+
     def _run_diagnosis_pipeline(incident_id: str) -> None:
         """后台异步执行 AI 只读取证、根因分析、生成分级修复提案与可选 ChatOps 推送。"""
         inc = db.get_incident(incident_id)
@@ -147,8 +155,12 @@ def build_router(
         }
 
     @router.post("/incidents/{incident_id}/diagnose")
-    def trigger_re_diagnosis(incident_id: str) -> dict[str, Any]:
+    def trigger_re_diagnosis(
+        incident_id: str,
+        x_opspilot_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
         """手动触发同步重新诊断（便于修改 SOP 或切换大模型后即时复测）。"""
+        _require_admin_token(x_opspilot_token)
         inc = db.get_incident(incident_id)
         if not inc:
             raise HTTPException(status_code=404, detail=f"事件 {incident_id} 不存在")
@@ -161,8 +173,11 @@ def build_router(
 
     @router.post("/incidents/{incident_id}/resolve")
     def resolve_incident_manually(
-        incident_id: str, req: ApprovalRequest | None = None
+        incident_id: str,
+        req: ApprovalRequest | None = None,
+        x_opspilot_token: str | None = Header(default=None),
     ) -> dict[str, Any]:
+        _require_admin_token(x_opspilot_token)
         operator = req.operator if req else "sre-oncall"
         comment = req.comment if req else "人工核验业务已恢复"
         updated, _ = db.resolve_incident(
@@ -178,8 +193,11 @@ def build_router(
 
     @router.post("/remediations/{proposal_id}/approve")
     def approve_remediation(
-        proposal_id: str, req: ApprovalRequest | None = None
+        proposal_id: str,
+        req: ApprovalRequest | None = None,
+        x_opspilot_token: str | None = Header(default=None),
     ) -> dict[str, Any]:
+        _require_admin_token(x_opspilot_token)
         operator = req.operator if req else "sre-oncall"
         comment = req.comment if req else ""
         expected_action = req.expected_action if req else None
@@ -201,9 +219,12 @@ def build_router(
 
     @router.post("/remediations/{proposal_id}/verify")
     def verify_remediation(
-        proposal_id: str, req: ApprovalRequest | None = None
+        proposal_id: str,
+        req: ApprovalRequest | None = None,
+        x_opspilot_token: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """对亲手执行原生命令后的提案立即触发健康复检与核销（后台巡检器每 5 秒亦会自动执行）。"""
+        _require_admin_token(x_opspilot_token)
         operator = req.operator if req else "sre-manual-native"
         comment = req.comment if req else "人工执行原生命令后触发健康复检"
         try:
@@ -224,8 +245,11 @@ def build_router(
 
     @router.post("/remediations/{proposal_id}/reject")
     def reject_remediation(
-        proposal_id: str, req: ApprovalRequest | None = None
+        proposal_id: str,
+        req: ApprovalRequest | None = None,
+        x_opspilot_token: str | None = Header(default=None),
     ) -> dict[str, Any]:
+        _require_admin_token(x_opspilot_token)
         operator = req.operator if req else "sre-oncall"
         comment = req.comment if req else ""
         try:
@@ -246,11 +270,16 @@ def build_router(
             "managed_containers": cfg.managed_containers,
             "llm_mode": cfg.effective_llm_mode,
             "llm_model": cfg.llm_model if cfg.effective_llm_mode == "llm" else "opspilot-deterministic-v1",
+            "admin_token_required": bool(cfg.api_admin_token),
         }
 
     @router.put("/policy")
-    def update_policy(req: PolicyUpdateRequest) -> dict[str, Any]:
+    def update_policy(
+        req: PolicyUpdateRequest,
+        x_opspilot_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
         """运行时动态切换 L1 自动自愈开关并持久化至 SQLite（重启不丢失），供 Grafana 开关与 API 调用。"""
+        _require_admin_token(x_opspilot_token)
         if req.auto_remediate_l1 is not None:
             cfg.auto_remediate_l1 = req.auto_remediate_l1
             db.set_state("auto_remediate_l1", "true" if req.auto_remediate_l1 else "false")
@@ -274,7 +303,10 @@ def build_router(
         }
 
     @router.post("/knowledge-base/reload")
-    def reload_knowledge_base() -> dict[str, Any]:
+    def reload_knowledge_base(
+        x_opspilot_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_admin_token(x_opspilot_token)
         info = kb.reload()
         db.add_audit_log(
             actor="sre-oncall",
@@ -293,8 +325,10 @@ def build_router(
     @router.post("/maintenance/prune")
     def prune_history_records(
         days: int = Query(default=30, ge=0, le=3650),
+        x_opspilot_token: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """按保留天数安全清理已闭环历史记录与旧日志（绝不删除活跃故障），并回收 SQLite 空间。"""
+        _require_admin_token(x_opspilot_token)
         result = db.prune_history(older_than_days=days)
         db.add_audit_log(
             actor="sre-cli",

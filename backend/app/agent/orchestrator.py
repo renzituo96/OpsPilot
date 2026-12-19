@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import re
@@ -117,10 +118,134 @@ class DiagnosticAgent:
             max_retries=0,
         )
 
+    def _collect_prefetched_evidence(
+        self, incident: dict[str, Any]
+    ) -> tuple[list[ToolCallTrace], list[str], dict[str, Any]]:
+        """
+        并发预采集核心 L0 只读证据（SOP 手册 + 容器状态 + 脱敏日志 + 对应 Prometheus 指标），
+        毫秒级汇总供 LLM 首轮直出结论（显著减少串行往返延迟）及 Mock 引擎复用。
+        """
+        service = incident["service"]
+        container = incident.get("container") or ""
+        alert_names = incident.get("alert_names", [])
+        alert_text = (
+            " ".join(alert_names)
+            + " "
+            + incident.get("title", "")
+            + " "
+            + incident.get("category", "")
+        )
+        alert_low = alert_text.lower()
+
+        is_host = service == "cloud-host" or not container
+        is_disk = "disk" in alert_low or incident["category"] == "disk"
+        is_down = "down" in alert_low or "probe" in alert_low or incident["category"] == "availability"
+        is_mem = "mem" in alert_low or "oom" in alert_low or incident["category"] == "memory"
+        is_5xx = (
+            "5xx" in alert_low
+            or "error" in alert_low
+            or "latency" in alert_low
+            or "slow" in alert_low
+            or incident["category"] in ("http_5xx", "latency")
+        )
+
+        if is_host and is_disk:
+            promql = '(1 - (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})) * 100'
+        elif is_host and is_mem:
+            promql = '(1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100'
+        elif is_host:
+            promql = '100 - (avg(rate(node_cpu_seconds_total{mode="idle"}[1m])) * 100)'
+        elif is_down:
+            promql = f'probe_success{{service="{service}"}}'
+        elif is_mem and container:
+            promql = f'container_memory_working_set_bytes{{name="{container}"}}'
+        elif is_5xx:
+            promql = f'probe_duration_seconds{{service="{service}"}}'
+        elif container:
+            promql = f'rate(container_cpu_usage_seconds_total{{name="{container}"}}[1m])'
+        else:
+            promql = "up"
+
+        specs: list[tuple[str, str, dict[str, Any]]] = [
+            ("sop", "search_sop_knowledge", {"query": alert_text, "top_k": 2}),
+        ]
+        if container and not is_host:
+            specs.append(("status", "get_container_status", {"container_name": container}))
+            specs.append(("logs", "get_container_logs", {"container_name": container, "tail": 40}))
+        specs.append(("prom", "query_prometheus", {"promql": promql}))
+
+        with ThreadPoolExecutor(max_workers=len(specs)) as pool:
+            futs = [
+                (slot, tool_name, args, pool.submit(self.toolset.execute_tool, tool_name, args))
+                for slot, tool_name, args in specs
+            ]
+            raw_results = [(slot, tool_name, args, fut.result()) for slot, tool_name, args, fut in futs]
+
+        traces: list[ToolCallTrace] = []
+        matched_sops: list[str] = []
+        results_by_slot: dict[str, dict[str, Any]] = {}
+        prefetched_items: list[dict[str, Any]] = []
+
+        for idx, (slot, tool_name, args, (res, ms)) in enumerate(raw_results, start=1):
+            summ, prev = summarize_tool_result(tool_name, res)
+            traces.append(
+                ToolCallTrace(
+                    step=idx,
+                    tool=tool_name,
+                    arguments=args,
+                    summary=summ,
+                    raw_preview=prev,
+                    duration_ms=ms,
+                )
+            )
+            results_by_slot[slot] = res
+            if slot == "sop" and res.get("ok"):
+                for m in res.get("matches", []):
+                    if m["filename"] not in matched_sops:
+                        matched_sops.append(m["filename"])
+
+            compact_res = res
+            if slot == "logs" and isinstance(res, dict):
+                compact_res = {
+                    "ok": res.get("ok"),
+                    "container": res.get("container"),
+                    "error_highlights": (res.get("error_highlights") or [])[-8:],
+                    "logs_tail": str(res.get("logs_tail") or "")[-1200:],
+                    "error": res.get("error"),
+                }
+            elif slot == "sop" and isinstance(res, dict):
+                compact_res = {
+                    "ok": res.get("ok"),
+                    "matches": [
+                        {
+                            "filename": m.get("filename"),
+                            "title": m.get("title"),
+                            "excerpt": m.get("excerpt"),
+                            "content": str(m.get("content") or "")[:900],
+                        }
+                        for m in (res.get("matches") or [])[:2]
+                    ],
+                }
+            prefetched_items.append({"tool": tool_name, "arguments": args, "result": compact_res})
+
+        return traces, matched_sops, {
+            "flags": {
+                "is_host": is_host,
+                "is_disk": is_disk,
+                "is_down": is_down,
+                "is_mem": is_mem,
+                "is_5xx": is_5xx,
+            },
+            "slots": results_by_slot,
+            "prefetched_items": prefetched_items,
+        }
+
     def _diagnose_with_llm(
         self, incident: dict[str, Any], raw_alerts: list[dict[str, Any]], start: float
     ) -> DiagnosisReport:
         client = self._create_openai_client()
+        traces, matched_sops_seen, bundle = self._collect_prefetched_evidence(incident)
+        step_idx = len(traces)
 
         alert_briefs = [
             {
@@ -132,7 +257,7 @@ class DiagnosticAgent:
             for a in raw_alerts[:8]
         ]
         user_msg = (
-            f"请对以下已收敛的运维故障事件执行只读取证并完成根因诊断：\n"
+            f"请对以下已收敛的运维故障事件完成根因诊断并输出纯 JSON 报告：\n"
             f"- Incident ID: {incident['id']}\n"
             f"- Service: {incident['service']}\n"
             f"- Container: {incident.get('container') or '未指定'}\n"
@@ -140,8 +265,11 @@ class DiagnosticAgent:
             f"- Category: {incident['category']}\n"
             f"- 收敛的原始告警总数: {incident['raw_alert_count']}\n"
             f"- 告警类型集合: {', '.join(incident['alert_names'])}\n"
-            f"- 代表性告警明细: {json.dumps(alert_briefs, ensure_ascii=False)}\n"
-            f"请至少调用 2~4 个只读工具核实真实指标、日志、容器状态与 SOP 手册后再给出最终 JSON 结论。"
+            f"- 代表性告警明细: {json.dumps(alert_briefs, ensure_ascii=False)}\n\n"
+            f"【系统已并发预采集的真实 L0 只读证据（请直接基于以下真实数据作答，严禁编造）】\n"
+            f"{json.dumps(bundle['prefetched_items'], ensure_ascii=False)}\n\n"
+            f"若上述证据已足够定位根因与推荐动作，请**直接输出最终纯 JSON 诊断报告**（无需重复调用已执行过的工具）；"
+            f"仅在确需补充额外 PromQL 指标或其他容器日志时再调用工具。"
         )
 
         messages: list[dict[str, Any]] = [
@@ -149,9 +277,6 @@ class DiagnosticAgent:
             {"role": "user", "content": user_msg},
         ]
         tools = self.toolset.openai_tool_schemas()
-        traces: list[ToolCallTrace] = []
-        matched_sops_seen: list[str] = []
-        step_idx = 0
         final_text = ""
 
         for _ in range(2):
@@ -172,15 +297,31 @@ class DiagnosticAgent:
                         "tool_calls": [tc.model_dump() for tc in msg.tool_calls],
                     }
                 )
+                parsed_calls: list[tuple[Any, str, dict[str, Any]]] = []
                 for tc in msg.tool_calls:
-                    step_idx += 1
-                    fn_name = tc.function.name
                     try:
                         fn_args = json.loads(tc.function.arguments or "{}")
                     except Exception:
                         fn_args = {}
+                    parsed_calls.append((tc, tc.function.name, fn_args))
 
-                    result, elapsed_ms = self.toolset.execute_tool(fn_name, fn_args)
+                if len(parsed_calls) > 1:
+                    with ThreadPoolExecutor(max_workers=min(4, len(parsed_calls))) as pool:
+                        futs = [
+                            (tc, fn_name, fn_args, pool.submit(self.toolset.execute_tool, fn_name, fn_args))
+                            for tc, fn_name, fn_args in parsed_calls
+                        ]
+                        exec_results = [
+                            (tc, fn_name, fn_args, fut.result()) for tc, fn_name, fn_args, fut in futs
+                        ]
+                else:
+                    exec_results = [
+                        (tc, fn_name, fn_args, self.toolset.execute_tool(fn_name, fn_args))
+                        for tc, fn_name, fn_args in parsed_calls
+                    ]
+
+                for tc, fn_name, fn_args, (result, elapsed_ms) in exec_results:
+                    step_idx += 1
                     summary_txt, preview = summarize_tool_result(fn_name, result)
                     traces.append(
                         ToolCallTrace(
@@ -260,91 +401,34 @@ class DiagnosticAgent:
     ) -> DiagnosisReport:
         """
         内置零成本智能取证诊断模式（Mock / 兜底引擎）：
-        同样调用真实 Prometheus / Docker / SOP 只读工具收集一手数据，无 API Key 时亦可完整运行。
+        同样并发调用真实 Prometheus / Docker / SOP 只读工具收集一手数据，无 API Key 时亦可完整运行。
         """
         service = incident["service"]
         container = incident.get("container") or ""
         alert_names = incident.get("alert_names", [])
-        alert_text = " ".join(alert_names) + " " + incident.get("title", "") + " " + incident.get("category", "")
-        alert_low = alert_text.lower()
 
-        traces: list[ToolCallTrace] = []
-        step = 0
+        traces, matched_sops, bundle = self._collect_prefetched_evidence(incident)
+        flags = bundle["flags"]
+        slots = bundle["slots"]
+        is_host = flags["is_host"]
+        is_disk = flags["is_disk"]
+        is_down = flags["is_down"]
+        is_mem = flags["is_mem"]
+        is_5xx = flags["is_5xx"]
 
-        def run_step(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
-            nonlocal step
-            step += 1
-            res, ms = self.toolset.execute_tool(tool_name, args)
-            summ, prev = summarize_tool_result(tool_name, res)
-            traces.append(
-                ToolCallTrace(
-                    step=step,
-                    tool=tool_name,
-                    arguments=args,
-                    summary=summ,
-                    raw_preview=prev,
-                    duration_ms=ms,
-                )
-            )
-            return res
-
-        sop_res = run_step("search_sop_knowledge", {"query": alert_text, "top_k": 2})
-        matched_sops = [m["filename"] for m in sop_res.get("matches", [])]
+        status_res = slots.get("status")
+        logs_res = slots.get("logs")
+        prom_res = slots.get("prom")
 
         evidence: list[str] = [
             f"告警收敛引擎已将 {incident['raw_alert_count']} 条原始告警聚合为事件 {incident['id']}（告警类型：{', '.join(alert_names)}）。"
         ]
-
-        is_host = service == "cloud-host" or not container
-        is_disk = "disk" in alert_low or incident["category"] == "disk"
-        is_down = "down" in alert_low or "probe" in alert_low or incident["category"] == "availability"
-        is_mem = "mem" in alert_low or "oom" in alert_low or incident["category"] == "memory"
-        is_5xx = (
-            "5xx" in alert_low
-            or "error" in alert_low
-            or "latency" in alert_low
-            or "slow" in alert_low
-            or incident["category"] in ("http_5xx", "latency")
-        )
-
-        status_res = None
-        logs_res = None
-        prom_res = None
-
-        if container and not is_host:
-            status_res = run_step("get_container_status", {"container_name": container})
-            if status_res.get("ok"):
-                evidence.append(
-                    f"Docker 容器检查：{container} 状态={status_res['status']}，"
-                    f"OOMKilled={status_res['oom_killed']}，退出码={status_res['exit_code']}，"
-                    f"重启次数={status_res['restart_count']}。"
-                )
-            logs_res = run_step("get_container_logs", {"container_name": container, "tail": 40})
-
-        if is_host and is_disk:
-            prom_res = run_step(
-                "query_prometheus",
-                {"promql": '(1 - (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})) * 100'},
+        if status_res and status_res.get("ok"):
+            evidence.append(
+                f"Docker 容器检查：{container} 状态={status_res['status']}，"
+                f"OOMKilled={status_res['oom_killed']}，退出码={status_res['exit_code']}，"
+                f"重启次数={status_res['restart_count']}。"
             )
-        elif is_down:
-            prom_res = run_step("query_prometheus", {"promql": f'probe_success{{service="{service}"}}'})
-        elif is_mem and container:
-            prom_res = run_step(
-                "query_prometheus",
-                {"promql": f'container_memory_working_set_bytes{{name="{container}"}}'},
-            )
-        elif is_5xx:
-            prom_res = run_step(
-                "query_prometheus",
-                {"promql": f'probe_duration_seconds{{service="{service}"}}'},
-            )
-        elif container:
-            prom_res = run_step(
-                "query_prometheus",
-                {"promql": f'rate(container_cpu_usage_seconds_total{{name="{container}"}}[1m])'},
-            )
-        else:
-            prom_res = run_step("query_prometheus", {"promql": "up"})
 
         if prom_res and prom_res.get("ok") and prom_res.get("series"):
             s0 = prom_res["series"][0]
