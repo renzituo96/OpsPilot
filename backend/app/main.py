@@ -30,6 +30,9 @@ def create_app(cfg: Settings | None = None, enable_reconciler: bool = True) -> F
     active_cfg = cfg or settings
 
     db = Database(active_cfg.database_path)
+    saved_auto = db.get_state("auto_remediate_l1")
+    if saved_auto in ("true", "false"):
+        active_cfg.auto_remediate_l1 = saved_auto == "true"
     kb = SOPKnowledgeBase(active_cfg.knowledge_base_dir)
     deduplicator = AlertDeduplicator(db=db, cfg=active_cfg)
     toolset = InvestigationToolset(cfg=active_cfg, kb=kb)
@@ -165,7 +168,7 @@ def create_app(cfg: Settings | None = None, enable_reconciler: bool = True) -> F
 
     @application.get("/metrics")
     def metrics():
-        sync_metrics_from_store(db, kb)
+        sync_metrics_from_store(db, kb, active_cfg)
         return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     # 便于单元测试直接访问内部组件

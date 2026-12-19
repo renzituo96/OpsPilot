@@ -999,6 +999,7 @@ class ChatOpsCommandRouter:
 
     def _cmd_toggle_auto(self, enabled: bool, operator: str, push_reply: bool) -> dict[str, Any]:
         self.cfg.auto_remediate_l1 = enabled
+        self.db.set_state("auto_remediate_l1", "true" if enabled else "false")
         self.db.add_audit_log(
             actor=operator,
             event_type="policy_updated",

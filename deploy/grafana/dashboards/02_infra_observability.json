@@ -4,7 +4,7 @@
   "tags": ["opspilot", "prometheus", "infra", "sre"],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "refresh": "5s",
   "time": { "from": "now-30m", "to": "now" },
   "panels": [
@@ -184,11 +184,11 @@
       "id": 7,
       "type": "timeseries",
       "title": "各接入业务外部探活延迟 (Blackbox)",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
-          "expr": "probe_duration_seconds",
+          "expr": "probe_duration_seconds and on(job, instance) probe_success @ end()",
           "legendFormat": "{{service}} ({{instance}})",
           "refId": "A"
         }
@@ -199,13 +199,16 @@
           "custom": { "lineWidth": 2, "fillOpacity": 12 }
         },
         "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }
       }
     },
     {
       "id": 8,
       "type": "timeseries",
       "title": "宿主机各容器 CPU 使用率趋势 (cAdvisor)",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
@@ -226,7 +229,7 @@
       "id": 9,
       "type": "timeseries",
       "title": "宿主机各容器内存占用趋势 (cAdvisor)",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 13 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
@@ -247,7 +250,7 @@
       "id": 10,
       "type": "timeseries",
       "title": "宿主机 CPU 与内存使用率曲线 (Node Exporter)",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 13 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {

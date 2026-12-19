@@ -4,15 +4,26 @@
   "tags": ["opspilot", "aiops", "sre"],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "5s",
   "time": { "from": "now-1h", "to": "now" },
   "panels": [
     {
+      "id": 11,
+      "type": "text",
+      "title": "",
+      "gridPos": { "h": 3, "w": 24, "x": 0, "y": 0 },
+      "options": {
+        "mode": "html",
+        "code": { "language": "plaintext", "showLineNumbers": false, "showMiniMap": false },
+        "content": "<iframe style=\"width:100%;height:70px;border:0;background:transparent;display:block;overflow:hidden;\" srcdoc=\"<!doctype html><html><head><meta charset='utf-8'><style>:root{--fg:#ccccdc;--muted:#8e92a4;--bg-chip:#22252b;--bd:#343741;--btn:#2a2e39;--btn-h:#363b48;--ok:#73bf69;--ok-bg:rgba(115,191,105,.16);--off:#ff9830;--off-bg:rgba(255,152,48,.16);--err:#f2495c;}:root.light{--fg:#1f2328;--muted:#57606a;--bg-chip:#eef1f4;--bd:#d0d7de;--btn:#f3f4f6;--btn-h:#e5e7eb;--ok:#2da44e;--ok-bg:rgba(45,164,78,.14);--off:#bf8700;--off-bg:rgba(191,135,0,.14);--err:#cf222e;}html,body{margin:0;padding:0;height:100%;overflow:hidden;background:transparent;color:var(--fg);font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:13px;}.bar{display:flex;align-items:center;justify-content:space-between;gap:14px;height:100%;padding:0 6px;box-sizing:border-box;flex-wrap:nowrap;}.left,.mid,.right{display:flex;align-items:center;gap:10px;min-width:0;}.mid{flex:1;justify-content:center;gap:16px;overflow:hidden;}.sw{position:relative;display:inline-block;width:46px;height:24px;flex:0 0 auto;cursor:pointer;}.sw input{opacity:0;width:0;height:0;}.sl{position:absolute;inset:0;background:#555a66;border-radius:24px;transition:.2s;}.sl:before{content:'';position:absolute;height:18px;width:18px;left:3px;bottom:3px;background:#fff;border-radius:50%;transition:.2s;box-shadow:0 1px 3px rgba(0,0,0,.35);}.sw input:checked+.sl{background:var(--ok);}.sw input:checked+.sl:before{transform:translateX(22px);}.sw input:disabled+.sl{opacity:.55;cursor:wait;}.title-col{display:flex;flex-direction:column;gap:2px;}.title-row{display:flex;align-items:center;gap:8px;font-weight:600;font-size:14px;white-space:nowrap;}.sub{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}.badge{padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600;white-space:nowrap;}.badge.on{background:var(--ok-bg);color:var(--ok);}.badge.off{background:var(--off-bg);color:var(--off);}.kv{display:flex;align-items:center;gap:6px;white-space:nowrap;font-size:12px;color:var(--muted);}.chip{padding:2px 8px;border-radius:4px;background:var(--bg-chip);border:1px solid var(--bd);color:var(--fg);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;}.chip.warn{color:var(--off);border-color:var(--off-bg);}.msg{font-size:12px;color:var(--muted);white-space:nowrap;}.msg.ok{color:var(--ok);}.msg.err{color:var(--err);}.btn{padding:4px 10px;border-radius:4px;border:1px solid var(--bd);background:var(--btn);color:var(--fg);font-size:12px;cursor:pointer;white-space:nowrap;}.btn:hover{background:var(--btn-h);}</style></head><body><div class='bar'><div class='left'><label class='sw' title='切换 AI 自动自愈开关'><input id='tg' type='checkbox' disabled><span class='sl'></span></label><div class='title-col'><div class='title-row'><span>AI 自动自愈</span><span id='bdg' class='badge off'>连接中...</span></div><div id='sub' class='sub'>正在读取策略配置...</div></div></div><div class='mid'><div class='kv'><span>托管白名单:</span><span id='wl' style='display:inline-flex;gap:5px;'>-</span></div><div class='kv'><span>AI 引擎:</span><span id='llm' class='chip'>-</span></div></div><div class='right'><span id='msg' class='msg'></span><button id='rf' class='btn' type='button'>刷新</button></div></div><script>(function(){const tg=document.getElementById('tg'),bdg=document.getElementById('bdg'),sub=document.getElementById('sub'),wl=document.getElementById('wl'),llm=document.getElementById('llm'),msg=document.getElementById('msg'),rf=document.getElementById('rf');let busy=false;function apiBase(){try{const l=window.parent.location;return l.protocol+'//'+l.hostname+':8000';}catch(e){return location.protocol+'//'+location.hostname+':8000';}}function syncTheme(){try{const bg=getComputedStyle(window.parent.document.body).backgroundColor||'';const m=bg.match(/\\d+/g);const light=m&&((+m[0]*299+ +m[1]*587+ +m[2]*114)/1000)>140;document.documentElement.classList.toggle('light',!!light);}catch(e){}}function setMsg(t,cls){msg.textContent=t||'';msg.className='msg'+(cls?' '+cls:'');}function render(d){const on=!!d.auto_remediate_l1;tg.checked=on;tg.disabled=false;bdg.textContent=on?'已开启':'已关闭';bdg.className='badge '+(on?'on':'off');sub.textContent=on?'白名单无状态容器异常自动重启并复检（冷却 '+d.remediation_cooldown_seconds+'s / 熔断 '+d.remediation_max_per_hour+'次/h）':'仅推送诊断报告与飞书审批卡片，等待人工点击确认后再执行';wl.textContent='';const list=Array.isArray(d.managed_containers)?d.managed_containers:[];if(list.length){list.slice(0,5).forEach(function(n){const s=document.createElement('span');s.className='chip';s.textContent=n;wl.appendChild(s);});if(list.length>5){const s=document.createElement('span');s.className='chip';s.textContent='+'+(list.length-5);wl.appendChild(s);}}else{const s=document.createElement('span');s.className='chip warn';s.textContent='未配置 (.env MANAGED_CONTAINERS)';wl.appendChild(s);}llm.textContent=d.llm_mode==='llm'?(d.llm_model||'LLM'):'Mock 零成本模式';}async function load(manual){if(busy)return;try{const r=await fetch(apiBase()+'/api/v1/policy',{cache:'no-store'});if(!r.ok)throw new Error('HTTP '+r.status);render(await r.json());if(manual)setMsg('已刷新','ok');}catch(e){bdg.textContent='连接失败';bdg.className='badge off';sub.textContent='无法访问后端 '+apiBase()+'/api/v1/policy（请确认 8000 端口已放行）';setMsg('后端离线或 8000 端口未通','err');}}tg.addEventListener('change',async function(){if(busy)return;const next=tg.checked;busy=true;tg.disabled=true;setMsg('正在切换...','');try{const r=await fetch(apiBase()+'/api/v1/policy',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto_remediate_l1:next,operator:'grafana-dashboard'})});if(!r.ok)throw new Error('HTTP '+r.status);render(await r.json());setMsg(next?'已开启自动自愈（已持久化）':'已关闭自动自愈（已持久化）','ok');}catch(e){tg.checked=!next;tg.disabled=false;setMsg('切换失败：无法连接 :8000','err');}finally{busy=false;}});rf.addEventListener('click',function(){syncTheme();load(true);});syncTheme();load(false);setInterval(function(){syncTheme();load(false);},10000);})();</script></body></html>\"></iframe>"
+      }
+    },
+    {
       "id": 1,
       "type": "gauge",
       "title": "告警收敛降噪率",
-      "gridPos": { "h": 5, "w": 4, "x": 0, "y": 0 },
+      "gridPos": { "h": 5, "w": 4, "x": 0, "y": 3 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         { "expr": "opspilot_noise_reduction_percent", "refId": "A", "instant": true }
@@ -44,7 +55,7 @@
       "id": 2,
       "type": "stat",
       "title": "原始触发告警总数",
-      "gridPos": { "h": 5, "w": 4, "x": 4, "y": 0 },
+      "gridPos": { "h": 5, "w": 4, "x": 4, "y": 3 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         { "expr": "opspilot_firing_alerts_count", "refId": "A", "instant": true }
@@ -67,7 +78,7 @@
       "id": 3,
       "type": "stat",
       "title": "收敛后故障事件 (Incidents)",
-      "gridPos": { "h": 5, "w": 4, "x": 8, "y": 0 },
+      "gridPos": { "h": 5, "w": 4, "x": 8, "y": 3 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         { "expr": "opspilot_incidents_count", "refId": "A", "instant": true }
@@ -90,7 +101,7 @@
       "id": 4,
       "type": "stat",
       "title": "待处置修复提案",
-      "gridPos": { "h": 5, "w": 4, "x": 12, "y": 0 },
+      "gridPos": { "h": 5, "w": 4, "x": 12, "y": 3 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         { "expr": "opspilot_pending_approvals_count", "refId": "A", "instant": true }
@@ -120,7 +131,7 @@
       "id": 5,
       "type": "stat",
       "title": "平均 AI 诊断耗时",
-      "gridPos": { "h": 5, "w": 4, "x": 16, "y": 0 },
+      "gridPos": { "h": 5, "w": 4, "x": 16, "y": 3 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         { "expr": "opspilot_avg_diagnosis_seconds", "refId": "A", "instant": true }
@@ -143,7 +154,7 @@
       "id": 6,
       "type": "stat",
       "title": "平均故障恢复时间 (MTTR)",
-      "gridPos": { "h": 5, "w": 4, "x": 20, "y": 0 },
+      "gridPos": { "h": 5, "w": 4, "x": 20, "y": 3 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         { "expr": "opspilot_avg_mttr_seconds", "refId": "A", "instant": true }
@@ -173,7 +184,7 @@
       "id": 7,
       "type": "timeseries",
       "title": "告警收敛降噪趋势（原始告警 vs 抑制数 vs 收敛事件）",
-      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 5 },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         { "expr": "opspilot_firing_alerts_count", "legendFormat": "原始触发告警", "refId": "A" },
@@ -194,7 +205,7 @@
       "id": 8,
       "type": "timeseries",
       "title": "事件闭环与三级自愈执行统计",
-      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 5 },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         { "expr": "opspilot_active_incidents_count", "legendFormat": "活跃故障事件", "refId": "A" },
@@ -216,7 +227,7 @@
       "id": 9,
       "type": "table",
       "title": "实时收敛事件与 AI 根因诊断总览表（最近 15 条）",
-      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 12 },
+      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 15 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
@@ -346,7 +357,7 @@
       "id": 10,
       "type": "text",
       "title": "双轨 ChatOps 群聊交互 & 运维维护速查（免登服务器 · 自然语言问答 + 卡片一键审批）",
-      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 21 },
+      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 24 },
       "options": {
         "mode": "markdown",
         "content": "日常告警与 AI 诊断自动推送至**飞书（推荐长连接）/ 钉钉 / 企业微信值班群**；修改 `knowledge_base/*.md` 保存后 5 秒自动热重载：\n\n- **自然语言只读巡检/排障**：群内 `@机器人` 直接问如 `看看服务器现在负载和容器正常吗`、`最近一次故障是什么原因`、`遇到 OOM 怎么排查`\n- **口语发起变更（秒弹确认按钮）**：说 `帮我把刚才那个故障修了吧`、`帮我关闭自愈功能`、`帮我清理 7 天前的历史记录`，点击卡片按钮二次确认即生效并原地刷新结果\n- **快捷指令与终端维护**：`状态` ｜ `活跃` ｜ `详情 <事件ID>` ｜ `审计` ｜ `开启自愈`/`关闭自愈` ｜ `清理历史 7`（或终端执行 `curl -X POST \"http://127.0.0.1:8000/api/v1/maintenance/prune?days=7\"`）"

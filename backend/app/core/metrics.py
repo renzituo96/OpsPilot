@@ -73,6 +73,10 @@ OPSPILOT_KB_DOCS_GAUGE = Gauge(
     "opspilot_kb_documents_count",
     "Number of indexed SOP-as-Code Markdown documents",
 )
+OPSPILOT_AUTO_REMEDIATE_ENABLED = Gauge(
+    "opspilot_auto_remediate_enabled",
+    "Whether L1 automatic container remediation is currently enabled (1=on, 0=off)",
+)
 OPSPILOT_RECENT_INCIDENT_INFO = Gauge(
     "opspilot_recent_incident_info",
     "Recent converged incidents with AI root cause and remediation metadata for Grafana table",
@@ -97,7 +101,7 @@ def _clean_label(value: Any, max_len: int = 100) -> str:
     return txt or "-"
 
 
-def sync_metrics_from_store(db: Any, kb: Any) -> None:
+def sync_metrics_from_store(db: Any, kb: Any, cfg: Any = None) -> None:
     """将 SQLite 持久化统计与最新事件摘要同步到 Prometheus Gauge，保证 Grafana 重启不丢数。"""
     stats = db.get_dashboard_stats()
     OPSPILOT_NOISE_REDUCTION_RATIO.set(stats["noise_reduction_rate"])
@@ -114,6 +118,8 @@ def sync_metrics_from_store(db: Any, kb: Any) -> None:
     )
     OPSPILOT_AVG_DIAGNOSIS_SECONDS_GAUGE.set(round((stats["avg_diagnosis_ms"] or 0.0) / 1000.0, 2))
     OPSPILOT_KB_DOCS_GAUGE.set(len(kb.list_documents()))
+    if cfg is not None:
+        OPSPILOT_AUTO_REMEDIATE_ENABLED.set(1.0 if cfg.auto_remediate_l1 else 0.0)
 
     OPSPILOT_RECENT_INCIDENT_INFO.clear()
     for inc in db.list_incidents(limit=15):

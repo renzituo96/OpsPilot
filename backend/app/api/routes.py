@@ -245,19 +245,21 @@ def build_router(
             "remediation_max_per_hour": cfg.remediation_max_per_hour,
             "managed_containers": cfg.managed_containers,
             "llm_mode": cfg.effective_llm_mode,
-            "llm_model": cfg.llm_model,
+            "llm_model": cfg.llm_model if cfg.effective_llm_mode == "llm" else "opspilot-deterministic-v1",
         }
 
     @router.put("/policy")
     def update_policy(req: PolicyUpdateRequest) -> dict[str, Any]:
-        """运行时动态切换 L1 自动自愈开关，便于演练对比“L1 自动修复”与“人工审批”。"""
+        """运行时动态切换 L1 自动自愈开关并持久化至 SQLite（重启不丢失），供 Grafana 开关与 API 调用。"""
         if req.auto_remediate_l1 is not None:
             cfg.auto_remediate_l1 = req.auto_remediate_l1
+            db.set_state("auto_remediate_l1", "true" if req.auto_remediate_l1 else "false")
         if req.l1_auto_actions is not None:
             allowed_auto = {"restart_container"}
             cfg.l1_auto_actions = [a for a in req.l1_auto_actions if a in allowed_auto]
+        actor = (req.operator or "sre-oncall").strip()[:64] or "sre-oncall"
         db.add_audit_log(
-            actor="sre-oncall",
+            actor=actor,
             event_type="policy_updated",
             detail=f"更新风控策略：auto_remediate_l1={cfg.auto_remediate_l1}, l1_auto_actions={cfg.l1_auto_actions}",
         )

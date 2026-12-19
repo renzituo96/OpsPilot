@@ -1062,3 +1062,51 @@ def test_empty_env_values_fall_back_safely(monkeypatch):
     monkeypatch.setenv("LLM_MODE", "mock")
     cfg3 = Settings()
     assert cfg3.effective_llm_mode == "mock"
+
+
+def test_auto_remediate_policy_persists_across_restart_and_metrics(tmp_path: Path):
+    """验证 Grafana 面板/API 与 ChatOps 切换自动自愈开关会持久化到 SQLite，重启不丢失且同步 /metrics。"""
+    cfg1 = _base_cfg(
+        tmp_path,
+        "policy_persist",
+        auto_remediate_l1=True,
+        managed_containers=["minishop-web", "minishop-backend"],
+    )
+    app1 = create_app(cfg1, enable_reconciler=False)
+    client1 = TestClient(app1)
+
+    assert "opspilot_auto_remediate_enabled 1.0" in client1.get("/metrics").text
+
+    # 模拟 Grafana 面板开关关闭自动自愈
+    r_off = client1.put(
+        "/api/v1/policy",
+        json={"auto_remediate_l1": False, "operator": "grafana-dashboard"},
+    )
+    assert r_off.status_code == 200
+    assert r_off.json()["auto_remediate_l1"] is False
+    assert r_off.json()["managed_containers"] == ["minishop-web", "minishop-backend"]
+    assert "opspilot_auto_remediate_enabled 0.0" in client1.get("/metrics").text
+
+    audits = client1.get("/api/v1/audit-logs?limit=5").json()["items"]
+    assert any(a["actor"] == "grafana-dashboard" and a["event_type"] == "policy_updated" for a in audits)
+
+    # 模拟容器重启：以默认 auto_remediate_l1=True 重新创建应用并挂载同一 SQLite
+    cfg2 = _base_cfg(
+        tmp_path,
+        "policy_persist",
+        auto_remediate_l1=True,
+        managed_containers=["minishop-web", "minishop-backend"],
+    )
+    app2 = create_app(cfg2, enable_reconciler=False)
+    client2 = TestClient(app2)
+    assert client2.get("/api/v1/policy").json()["auto_remediate_l1"] is False
+    assert "opspilot_auto_remediate_enabled 0.0" in client2.get("/metrics").text
+
+    # 模拟飞书群聊重新开启自愈并验证持久化
+    r_on = client2.post(
+        "/api/v1/chatops/command",
+        json={"text": "开启自愈", "operator": "feishu:ou_sre", "push_reply": False},
+    )
+    assert r_on.status_code == 200 and r_on.json()["ok"] is True
+    assert app2.state.db.get_state("auto_remediate_l1") == "true"
+    assert "opspilot_auto_remediate_enabled 1.0" in client2.get("/metrics").text
