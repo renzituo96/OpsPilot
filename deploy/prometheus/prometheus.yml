@@ -34,8 +34,10 @@ scrape_configs:
     static_configs:
       - targets: ["cadvisor:8080"]
 
-  # 零代码侵入外部黑盒探活（默认探测 OpsPilot 自身健康接口作为开箱示例；
-  # 接入自有业务时直接新增一组 static_configs 填写业务 URL、service 与 container 即可）
+  # 1) HTTP 外部黑盒探活（严格校验 HTTP 200~299 与接口耗时）
+  # 注意：接入自有业务时切勿盲目照抄 /health！请先确认所填路径真实返回 HTTP 200
+  # （前端填 http://容器:80/；后端填 /health、/actuator/health 或任意免登录轻量只读 GET 接口）。
+  # 修改后执行 curl -X POST http://127.0.0.1:9090/-/reload 零停机热加载。
   - job_name: "blackbox-http"
     metrics_path: /probe
     params:
@@ -47,12 +49,18 @@ scrape_configs:
           service: "opspilot-backend"
           container: "opspilot-backend"
           env: "production"
-      # 接入自定义业务示例（取消注释并修改为你的业务地址与容器名，再 POST /-/reload 热加载）：
+      # 接入自定义 HTTP 业务示例（取消注释并修改为实际返回 200 的地址与容器名）：
       # - targets:
-      #     - "http://my-web-app:8080/health"
+      #     - "http://my-web:80/"
       #   labels:
-      #     service: "my-web-app"
-      #     container: "my-web-app"
+      #     service: "my-web"
+      #     container: "my-web"
+      #     env: "production"
+      # - targets:
+      #     - "http://my-api:8080/health"
+      #   labels:
+      #     service: "my-api"
+      #     container: "my-api"
       #     env: "production"
     relabel_configs:
       - source_labels: [__address__]
@@ -61,3 +69,30 @@ scrape_configs:
         target_label: instance
       - target_label: __address__
         replacement: "blackbox-exporter:9115"
+
+  # 2) TCP 端口黑盒探活（适用于 MySQL / Redis / PostgreSQL / MQ，以及无免登录 HTTP 接口的后端端口）
+  # 使用时取消下方整段注释并替换为你的「容器名:端口」，再 POST /-/reload 热加载即可：
+  # - job_name: "blackbox-tcp"
+  #   metrics_path: /probe
+  #   params:
+  #     module: [tcp_connect]
+  #   static_configs:
+  #     - targets:
+  #         - "my-mysql:3306"
+  #       labels:
+  #         service: "my-mysql"
+  #         container: "my-mysql"
+  #         env: "production"
+  #     - targets:
+  #         - "my-redis:6379"
+  #       labels:
+  #         service: "my-redis"
+  #         container: "my-redis"
+  #         env: "production"
+  #   relabel_configs:
+  #     - source_labels: [__address__]
+  #       target_label: __param_target
+  #     - source_labels: [__param_target]
+  #       target_label: instance
+  #     - target_label: __address__
+  #       replacement: "blackbox-exporter:9115"

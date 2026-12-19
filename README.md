@@ -32,7 +32,7 @@ flowchart LR
 
 ## 一、快速开始
 
-> **环境要求：需提前安装dokcer**
+> **环境要求：需提前安装 Docker（含 Docker Compose 插件）**
 
 ### 1. 克隆项目并配置 `.env`
 
@@ -95,20 +95,30 @@ docker network connect opspilot_opspilot-net my-web-app
 
 ### 2. 在 `prometheus.yml` 追加探活目标并热重载
 
-打开 `deploy/prometheus/prometheus.yml`，在 `blackbox-http` 的 `static_configs:` 下新增你的业务地址（通用告警规则 `ServiceProbeFailed` / `ServiceSlowResponse` / `ContainerHighCPU` / `ContainerHighMemory` / `ContainerOOMKilled` 均已内置，**无需手写重复规则**；TCP 端口探测改为 `module: [tcp_connect]` 即可）：
+打开 `deploy/prometheus/prometheus.yml`，按业务类型填写探测目标（通用告警规则 `ServiceProbeFailed` / `ServiceSlowResponse` / `ContainerHighCPU` / `ContainerHighMemory` / `ContainerOOMKilled` 均已内置，**无需手写重复规则**）：
+
+> **避坑提醒（必看）**：`blackbox-http` 使用严格 `http_2xx` 校验，**只有返回 HTTP `200~299` 才算在线，切勿给所有服务都照抄 `/health`**！
+> - **前端 / 有健康接口的 HTTP 服务**：填返回 `200` 的路径（如 `http://my-web:80/`、`http://my-api:8080/health` 或 `/actuator/health`）。
+> - **无 `/health` 且根路径返回 `404/401` 的后端**：改填任意免登录轻量只读 GET 接口（如字典/分类/版本号接口），或改走下方 `blackbox-tcp` 探测端口。
+> - **MySQL / Redis / MQ 等非 HTTP 中间件**：必须走 `blackbox-tcp`（`module: [tcp_connect]`），只填 `容器名:端口`（如 `my-mysql:3306`）。
 
 ```yaml
-      - targets: ["http://my-web-app:8080/health"]
-        labels:
-          service: "my-web-app"
-          container: "my-web-app"
-          env: "production"
+# 1) HTTP 服务（追加到 blackbox-http 的 static_configs 下，须确保该路径返回 HTTP 200）
+      - targets: ["http://my-web:80/"]
+        labels: { service: "my-web", container: "my-web", env: "production" }
+      - targets: ["http://my-api:8080/health"]      # 若无 /health，改为实际返回 200 的轻量 GET 接口
+        labels: { service: "my-api", container: "my-api", env: "production" }
+
+# 2) MySQL / Redis 等 TCP 服务（取消 prometheus.yml 中 blackbox-tcp 注释并填写 容器名:端口）
+      - targets: ["my-mysql:3306"]
+        labels: { service: "my-mysql", container: "my-mysql", env: "production" }
 ```
 
-执行零停机热加载：
+执行零停机热加载并验证全部目标 `probe_success == 1`：
 
 ```bash
 curl -X POST http://127.0.0.1:9090/-/reload
+curl -s 'http://127.0.0.1:9090/api/v1/query?query=probe_success' | python3 -m json.tool
 ```
 
 ### 3. 按需配置白名单与专属业务 SOP
@@ -153,6 +163,5 @@ OpsPilot/
 ├── backend/                      # FastAPI + SQLite + AI Agent + 飞书长连接 + 自动化测试
 ├── knowledge_base/               # 5 篇通用云原生 SOP 手册（纯 Markdown，5s 自动热重载）
 └── docs/
-    ├── 平台接入与进阶配置指南.md
-    └── 原生Linux与生产排障实战手册.md
+    └── 平台接入与进阶配置指南.md
 ```
