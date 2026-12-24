@@ -34,7 +34,7 @@ scrape_configs:
     static_configs:
       - targets: ["cadvisor:8080"]
 
-  # 1) HTTP 探活：填写业务任意一个免登录且返回 HTTP 200 的页面或 GET 接口，修改后 POST /-/reload 热加载
+  # 1) HTTP 黑盒探活：业务端点由 OpsPilot discovery 自动写入 targets_http.json（FileSD 免 reload 自动发现）
   - job_name: "blackbox-http"
     metrics_path: /probe
     params:
@@ -46,19 +46,10 @@ scrape_configs:
           service: "opspilot-backend"
           container: "opspilot-backend"
           env: "production"
-      # 接入自定义 HTTP 业务示例（取消注释并修改为实际返回 200 的地址与容器名）：
-      # - targets:
-      #     - "http://my-web:80/"
-      #   labels:
-      #     service: "my-web"
-      #     container: "my-web"
-      #     env: "production"
-      # - targets:
-      #     - "http://my-api:8080/health"
-      #   labels:
-      #     service: "my-api"
-      #     container: "my-api"
-      #     env: "production"
+    file_sd_configs:
+      - files:
+          - "/etc/prometheus/targets/targets_http.json"
+        refresh_interval: 10s
     relabel_configs:
       - source_labels: [__address__]
         target_label: __param_target
@@ -67,29 +58,19 @@ scrape_configs:
       - target_label: __address__
         replacement: "blackbox-exporter:9115"
 
-  # 2) TCP 端口黑盒探活（适用于 MySQL / Redis / PostgreSQL / MQ，以及无免登录 HTTP 接口的后端端口）
-  # 使用时取消下方整段注释并替换为你的「容器名:端口」，再 POST /-/reload 热加载即可：
-  # - job_name: "blackbox-tcp"
-  #   metrics_path: /probe
-  #   params:
-  #     module: [tcp_connect]
-  #   static_configs:
-  #     - targets:
-  #         - "my-mysql:3306"
-  #       labels:
-  #         service: "my-mysql"
-  #         container: "my-mysql"
-  #         env: "production"
-  #     - targets:
-  #         - "my-redis:6379"
-  #       labels:
-  #         service: "my-redis"
-  #         container: "my-redis"
-  #         env: "production"
-  #   relabel_configs:
-  #     - source_labels: [__address__]
-  #       target_label: __param_target
-  #     - source_labels: [__param_target]
-  #       target_label: instance
-  #     - target_label: __address__
-  #       replacement: "blackbox-exporter:9115"
+  # 2) TCP 黑盒探活：有状态数据库/中间件与非 HTTP 端口自动写入 targets_tcp.json
+  - job_name: "blackbox-tcp"
+    metrics_path: /probe
+    params:
+      module: [tcp_connect]
+    file_sd_configs:
+      - files:
+          - "/etc/prometheus/targets/targets_tcp.json"
+        refresh_interval: 10s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: "blackbox-exporter:9115"

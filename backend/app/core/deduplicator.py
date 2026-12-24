@@ -1,7 +1,8 @@
 import hashlib
+import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from app.config import Settings
 from app.core.metrics import (
@@ -18,38 +19,58 @@ SEVERITY_RANK = {"info": 1, "warning": 2, "critical": 3}
 @dataclass
 class AlertProcessResult:
     received: int
-    created_incidents: list[str]
-    converged_incidents: list[str]
-    resolved_incidents: list[str]
+    created_incidents: list[str] = field(default_factory=list)
+    converged_incidents: list[str] = field(default_factory=list)
+    resolved_incidents: list[str] = field(default_factory=list)
+    silenced_count: int = 0
+
+
+def normalize_service_and_container(labels: dict[str, str]) -> tuple[str, str, str]:
+    alertname = labels.get("alertname", "UnnamedAlert")
+    category = labels.get("category", "")
+    raw_service = str(labels.get("service") or "").strip()
+    raw_container = str(labels.get("container") or labels.get("name") or "").strip()
+
+    is_host = (
+        alertname.startswith("Host")
+        or category in ("disk", "host_cpu", "host_mem")
+        or (raw_service in ("cloud-host", "host", "docker-host") and not raw_container)
+    )
+    if is_host:
+        service = raw_service or "cloud-host"
+        container = ""
+    else:
+        service = raw_service or raw_container or str(labels.get("job") or "unknown-service")
+        container = raw_container or service
+    return service, container, alertname
 
 
 def compute_fingerprint(alert: AlertItem) -> str:
-    if alert.fingerprint:
-        return alert.fingerprint
-    labels = alert.labels
-    key = "|".join(
-        [
-            labels.get("alertname", "UnknownAlert"),
-            labels.get("service", labels.get("job", "unknown-service")),
-            labels.get("container", ""),
-            labels.get("instance", ""),
-        ]
-    )
+    """统一语义指纹：忽略上游告警源随机 fingerprint，确保 Docker 监测与 Alertmanager 同源同构。"""
+    service, container, alertname = normalize_service_and_container(alert.labels)
+    key = f"{alertname}|{service}|{container}"
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
 
 
 def infer_category(alertname: str, labels: dict[str, str]) -> str:
     if labels.get("category"):
-        return labels["category"]
+        cat = labels["category"]
+        if cat == "http_5xx" and alertname == "ContainerLogErrorStorm":
+            return "log_error"
+        return cat
     low = alertname.lower()
-    if "down" in low or "unreachable" in low:
+    if "logerror" in low or "log_storm" in low or "logstorm" in low:
+        return "log_error"
+    if "down" in low or "unreachable" in low or "unhealthy" in low or "crash" in low or "probe" in low:
         return "availability"
     if "oom" in low or "mem" in low:
         return "memory"
     if "cpu" in low:
         return "cpu"
-    if "5xx" in low or "error" in low:
+    if "5xx" in low:
         return "http_5xx"
+    if "error" in low:
+        return "log_error"
     if "latency" in low or "slow" in low:
         return "latency"
     if "disk" in low or "space" in low:
@@ -58,192 +79,256 @@ def infer_category(alertname: str, labels: dict[str, str]) -> str:
 
 
 class AlertDeduplicator:
-    """
-    企业级告警收敛降噪引擎：
-    1. 指纹去重（相同告警活跃期内合并计数）
-    2. 时间窗口 + 同服务关联收敛（同一服务爆发的连锁衍生告警合并为 1 个 Incident）
-    3. 严重级别自动升级 + 恢复信号自动收敛闭环与 MTTR 统计
-    """
+    """企业级告警收敛：维护窗口静默抑制 + 统一指纹去重 + 同服务/容器窗口关联 + 恢复收敛闭环。"""
 
-    def __init__(self, db: Database, cfg: Settings):
+    def __init__(self, db: Database, cfg: Settings, discovery: object | None = None):
         self.db = db
         self.cfg = cfg
+        self.discovery = discovery
+        # 进程级收敛互斥锁：消除多 Webhook 线程/巡检线程并发时的“检查后插入”竞态与计数丢失
+        self._process_lock = threading.RLock()
 
     def process_alerts(self, alerts: list[AlertItem]) -> AlertProcessResult:
-        now = time.time()
-        created: list[str] = []
-        converged: list[str] = []
-        resolved: list[str] = []
+        with self._process_lock:
+            now = time.time()
+            created: list[str] = []
+            converged: list[str] = []
+            resolved: list[str] = []
+            silenced_count = 0
 
-        for alert in alerts:
-            fp = compute_fingerprint(alert)
-            labels = alert.labels
-            annotations = alert.annotations
-            alertname = labels.get("alertname", "UnnamedAlert")
-            service = labels.get("service") or labels.get("job") or "unknown-service"
-            container = labels.get("container") or labels.get("name") or ""
-            severity = labels.get("severity", "warning").lower()
-            if severity not in SEVERITY_RANK:
-                severity = "warning"
-            category = infer_category(alertname, labels)
-            summary = annotations.get("summary") or f"{service} 触发告警 {alertname}"
-            description = annotations.get("description") or summary
-            status = alert.status.lower()
+            for alert in alerts:
+                if self.discovery is not None and hasattr(self.discovery, "enrich_alert_labels"):
+                    labels = self.discovery.enrich_alert_labels(dict(alert.labels))
+                else:
+                    labels = dict(alert.labels)
+                annotations = alert.annotations
+                service, container, alertname = normalize_service_and_container(labels)
+                fp = compute_fingerprint(alert)
+                severity = str(labels.get("severity", "warning")).lower()
+                if severity not in SEVERITY_RANK:
+                    severity = "warning"
+                category = infer_category(alertname, labels)
+                summary = annotations.get("summary") or f"{service} 触发告警 {alertname}"
+                description = annotations.get("description") or summary
+                status = str(alert.status or "firing").lower()
 
-            if status == "resolved":
-                inc_id = self._handle_resolved(
-                    fp=fp,
-                    alertname=alertname,
-                    service=service,
-                    severity=severity,
-                    summary=summary,
-                    description=description,
-                    labels=labels,
-                    now=now,
-                )
-                if inc_id and inc_id not in resolved:
-                    resolved.append(inc_id)
-                continue
-
-            # --- 处理 firing 告警 ---
-            # 1) 先按指纹查活跃事件（严格去重）
-            existing = self.db.find_active_incident_by_fingerprint(fp)
-            dedup_action = "deduplicated"
-
-            # 2) 再按“同服务 + 时间窗口”查找可收敛的活跃事件（关联降噪）
-            if existing is None:
-                min_updated = now - self.cfg.alert_correlation_window_seconds
-                existing = self.db.find_active_incident_for_service(service, min_updated)
-                dedup_action = "correlated"
-
-            if existing is not None:
-                inc_id = existing["id"]
-                alert_names = list(existing["alert_names"])
-                if alertname not in alert_names:
-                    alert_names.append(alertname)
-                fingerprints = list(existing["fingerprints"])
-                if fp not in fingerprints:
-                    fingerprints.append(fp)
-
-                # 若之前已标记该指纹恢复，重新 firing 则移除其 resolved 标记
-                res_fps = [x for x in existing["resolved_fingerprints"] if x != fp]
-
-                # 严重级别只升不降
-                new_severity = existing["severity"]
-                if SEVERITY_RANK.get(severity, 2) > SEVERITY_RANK.get(new_severity, 2):
-                    new_severity = severity
-
-                new_category = (
-                    "multi"
-                    if len(alert_names) > 1 and existing["category"] != category
-                    else existing["category"]
-                )
-                new_title = (
-                    f"[{service}] 复合故障告警（已收敛 {len(alert_names)} 类异常）"
-                    if len(alert_names) > 1
-                    else existing["title"]
-                )
-
-                self.db.update_incident(
-                    inc_id,
-                    raw_alert_count=existing["raw_alert_count"] + 1,
-                    alert_names=alert_names,
-                    fingerprints=fingerprints,
-                    resolved_fingerprints=res_fps,
-                    severity=new_severity,
-                    category=new_category,
-                    title=new_title,
-                    updated_at=now,
-                )
-                self.db.insert_raw_alert(
-                    {
-                        "incident_id": inc_id,
-                        "fingerprint": fp,
-                        "alertname": alertname,
-                        "service": service,
-                        "severity": severity,
-                        "status": "firing",
-                        "summary": summary,
-                        "description": description,
-                        "labels": labels,
-                        "dedup_action": dedup_action,
-                        "received_at": now,
-                    }
-                )
-                if dedup_action == "correlated":
-                    self.db.add_audit_log(
-                        actor="system",
-                        event_type="alert_converged",
-                        incident_id=inc_id,
-                        detail=f"新增关联告警 {alertname} 已收敛至事件 {inc_id}，当前累计原始告警 {existing['raw_alert_count'] + 1} 条",
+                # 1) 恢复信号优先处理（即使处于静默窗口也允许恢复闭环）
+                if status == "resolved":
+                    inc_id = self._handle_resolved(
+                        fp=fp, alertname=alertname, service=service, container=container,
+                        severity=severity, summary=summary, description=description,
+                        labels=labels, now=now,
                     )
-                OPSPILOT_ALERTS_RECEIVED.labels(
-                    service=service, severity=severity, dedup_action=dedup_action
-                ).inc()
-                if inc_id not in converged and inc_id not in created:
-                    converged.append(inc_id)
-            else:
-                # 新建 Incident
-                inc_id = f"INC-{time.strftime('%m%d%H%M')}-{uuid.uuid4().hex[:4].upper()}"
-                self.db.create_incident(
-                    {
-                        "id": inc_id,
-                        "service": service,
-                        "container": container,
-                        "title": summary,
-                        "severity": severity,
-                        "category": category,
-                        "status": "open",
-                        "raw_alert_count": 1,
-                        "alert_names": [alertname],
-                        "fingerprints": [fp],
-                        "resolved_fingerprints": [],
-                        "created_at": now,
+                    if inc_id and inc_id not in resolved:
+                        resolved.append(inc_id)
+                    continue
+
+                # 2) 发布维护窗口静默检查：抑制新建事件与告警打扰（不触发 AI 与自愈）
+                silence = self.db.is_silenced(service, container)
+                if silence is not None:
+                    silenced_count += 1
+                    self.db.insert_raw_alert(
+                        {
+                            "incident_id": "",
+                            "fingerprint": fp,
+                            "alertname": alertname,
+                            "service": service,
+                            "severity": severity,
+                            "status": "firing",
+                            "summary": summary,
+                            "description": description,
+                            "labels": labels,
+                            "dedup_action": "silenced",
+                            "received_at": now,
+                        }
+                    )
+                    OPSPILOT_ALERTS_RECEIVED.labels(
+                        service=service, severity=severity, dedup_action="silenced"
+                    ).inc()
+                    continue
+
+                # 3) 指纹精确去重 -> 同服务+容器时间窗关联收敛
+                existing = self.db.find_active_incident_by_fingerprint(fp)
+                dedup_action = "deduplicated"
+                if existing is None and not container:
+                    existing = self.db.find_active_incident_for_service(
+                        service, now - self.cfg.alert_correlation_window_seconds, ""
+                    )
+                    dedup_action = "correlated"
+                elif existing is None and container:
+                    existing = self.db.find_active_incident_for_service(
+                        service, now - self.cfg.alert_correlation_window_seconds, container
+                    )
+                    dedup_action = "correlated"
+
+                owner = str(labels.get("owner") or "")
+                tier = str(labels.get("tier") or "")
+
+                if existing is not None:
+                    inc_id = existing["id"]
+                    alert_names = list(existing["alert_names"])
+                    is_new_type = alertname not in alert_names
+                    if is_new_type:
+                        alert_names.append(alertname)
+                    fingerprints = list(existing["fingerprints"])
+                    if fp not in fingerprints:
+                        fingerprints.append(fp)
+                    res_fps = [x for x in existing["resolved_fingerprints"] if x != fp]
+
+                    new_severity = existing["severity"]
+                    if SEVERITY_RANK.get(severity, 2) > SEVERITY_RANK.get(new_severity, 2):
+                        new_severity = severity
+                    new_category = (
+                        existing["category"]
+                        if existing["category"] == category or existing["category"] == "multi"
+                        else "multi"
+                    )
+                    # 若原因为 log_error 后叠加真实可用性/http_5xx 异常，升级类别
+                    if existing["category"] == "log_error" and category in ("availability", "http_5xx", "memory"):
+                        new_category = category
+                    new_title = (
+                        f"[{service}] 复合故障告警（已收敛 {len(alert_names)} 类异常）"
+                        if len(alert_names) > 1
+                        else existing["title"]
+                    )
+                    # 已升级人工或正在自愈的事件保持原状态，绝不因新告警退回到 open 重复触发 AI
+                    cur_status = existing["status"]
+                    fields: dict = {
+                        "raw_alert_count": existing["raw_alert_count"] + 1,
+                        "alert_names": alert_names,
+                        "fingerprints": fingerprints,
+                        "resolved_fingerprints": res_fps,
+                        "severity": new_severity,
+                        "category": new_category,
+                        "title": new_title,
+                        "last_alert_at": now,
                         "updated_at": now,
                     }
-                )
-                self.db.insert_raw_alert(
-                    {
-                        "incident_id": inc_id,
-                        "fingerprint": fp,
-                        "alertname": alertname,
-                        "service": service,
-                        "severity": severity,
-                        "status": "firing",
-                        "summary": summary,
-                        "description": description,
-                        "labels": labels,
-                        "dedup_action": "created_incident",
-                        "received_at": now,
-                    }
-                )
-                self.db.add_audit_log(
-                    actor="system",
-                    event_type="incident_created",
-                    incident_id=inc_id,
-                    detail=f"新建故障事件 {inc_id}：[{severity.upper()}] {summary}",
-                )
-                OPSPILOT_ALERTS_RECEIVED.labels(
-                    service=service, severity=severity, dedup_action="created_incident"
-                ).inc()
-                OPSPILOT_INCIDENTS_CREATED.labels(service=service, severity=severity).inc()
-                created.append(inc_id)
+                    if owner and not existing.get("owner"):
+                        fields["owner"] = owner
+                    if tier and not existing.get("tier"):
+                        fields["tier"] = tier
+                    if labels.get("image") and not existing.get("image"):
+                        fields["image"] = str(labels["image"])
 
-        stats = self.db.get_dashboard_stats()
-        OPSPILOT_NOISE_REDUCTION_RATIO.set(stats["noise_reduction_rate"])
+                    # P3 关注提醒若后续升级为严重业务可用性信号（critical 5xx/宕机/OOM 等），重新触发诊断并升级通知，绝不吞告警
+                    reactivated_for_upgrade = False
+                    if (
+                        cur_status == "escalated"
+                        and existing.get("alert_level") == "P3"
+                        and severity == "critical"
+                        and category in ("availability", "http_5xx", "memory")
+                    ):
+                        fields["status"] = "open"
+                        reactivated_for_upgrade = True
 
-        return AlertProcessResult(
-            received=len(alerts),
-            created_incidents=created,
-            converged_incidents=converged,
-            resolved_incidents=resolved,
-        )
+                    self.db.update_incident(inc_id, **fields)
+                    if reactivated_for_upgrade:
+                        self.db.add_audit_log(
+                            actor="system",
+                            event_type="attention_escalated",
+                            incident_id=inc_id,
+                            detail=f"关注级苗头（P3）出现严重故障信号 {alertname}，自动升级重新诊断",
+                        )
+
+                    self.db.insert_raw_alert(
+                        {
+                            "incident_id": inc_id,
+                            "fingerprint": fp,
+                            "alertname": alertname,
+                            "service": service,
+                            "severity": severity,
+                            "status": "firing",
+                            "summary": summary,
+                            "description": description,
+                            "labels": labels,
+                            "dedup_action": dedup_action,
+                            "received_at": now,
+                        }
+                    )
+                    OPSPILOT_ALERTS_RECEIVED.labels(
+                        service=service, severity=severity, dedup_action=dedup_action
+                    ).inc()
+
+                    if dedup_action == "correlated" and is_new_type:
+                        self.db.add_audit_log(
+                            actor="system",
+                            event_type="alert_converged",
+                            incident_id=inc_id,
+                            detail=f"新增关联告警 {alertname} 已收敛至事件 {inc_id}（当前状态 {cur_status}）",
+                        )
+                    # 仅尚未进入诊断流程的 open 事件可补充触发；escalated/remediating 事件不重复打扰
+                    if (cur_status == "open" or reactivated_for_upgrade) and inc_id not in converged and inc_id not in created:
+                        converged.append(inc_id)
+                else:
+                    inc_id = f"INC-{time.strftime('%m%d%H%M')}-{uuid.uuid4().hex[:4].upper()}"
+                    self.db.create_incident(
+                        {
+                            "id": inc_id,
+                            "service": service,
+                            "container": container,
+                            "image": str(labels.get("image") or ""),
+                            "title": summary,
+                            "severity": severity,
+                            "category": category,
+                            "status": "open",
+                            "owner": owner,
+                            "tier": tier,
+                            "raw_alert_count": 1,
+                            "alert_names": [alertname],
+                            "fingerprints": [fp],
+                            "resolved_fingerprints": [],
+                            "created_at": now,
+                            "updated_at": now,
+                            "last_alert_at": now,
+                        }
+                    )
+                    self.db.insert_raw_alert(
+                        {
+                            "incident_id": inc_id,
+                            "fingerprint": fp,
+                            "alertname": alertname,
+                            "service": service,
+                            "severity": severity,
+                            "status": "firing",
+                            "summary": summary,
+                            "description": description,
+                            "labels": labels,
+                            "dedup_action": "created_incident",
+                            "received_at": now,
+                        }
+                    )
+                    self.db.add_audit_log(
+                        actor="system",
+                        event_type="incident_created",
+                        incident_id=inc_id,
+                        detail=f"新建故障事件 {inc_id}：[{severity.upper()}] {summary}",
+                    )
+                    OPSPILOT_ALERTS_RECEIVED.labels(
+                        service=service, severity=severity, dedup_action="created_incident"
+                    ).inc()
+                    OPSPILOT_INCIDENTS_CREATED.labels(service=service, severity=severity).inc()
+                    created.append(inc_id)
+
+            stats = self.db.get_dashboard_stats()
+            OPSPILOT_NOISE_REDUCTION_RATIO.set(stats["noise_reduction_rate"])
+
+            return AlertProcessResult(
+                received=len(alerts),
+                created_incidents=created,
+                converged_incidents=converged,
+                resolved_incidents=resolved,
+                silenced_count=silenced_count,
+            )
+
 
     def _handle_resolved(
         self,
+        *,
         fp: str,
         alertname: str,
         service: str,
+        container: str,
         severity: str,
         summary: str,
         description: str,
@@ -252,7 +337,7 @@ class AlertDeduplicator:
     ) -> str | None:
         existing = self.db.find_active_incident_by_fingerprint(fp)
         if existing is None:
-            existing = self.db.find_active_incident_for_service(service, 0.0)
+            existing = self.db.find_active_incident_for_service(service, 0.0, container)
         if existing is None:
             return None
 
@@ -281,35 +366,15 @@ class AlertDeduplicator:
             res_fps.append(fp)
 
         all_resolved = all(x in res_fps for x in existing["fingerprints"])
-        if all_resolved:
-            mttr = round(max(1.0, now - existing["created_at"]), 1)
-            self.db.update_incident(
+        # remediating 状态由自愈执行器独占闭环（其正在做真实复检），外部 resolved 仅记录指纹不抢跑关单
+        if all_resolved and existing["status"] != "remediating":
+            _, _, just_closed = self.db.resolve_incident(
                 inc_id,
-                status="resolved",
-                resolved_fingerprints=res_fps,
-                resolved_at=now,
-                mttr_seconds=mttr,
-                updated_at=now,
+                operator="monitor-resolved",
+                comment=f"全部关联告警信号均已恢复（{summary}）",
+                source="monitor-recovery",
             )
-            # 同步核销该事件名下尚未处理的待处置提案，保证待处置数与事件状态完全一致
-            for rem in self.db.list_remediations(incident_id=inc_id, limit=5):
-                if rem["status"] in ("pending_approval", "blocked_guardrail"):
-                    self.db.update_remediation(
-                        rem["id"],
-                        status="succeeded",
-                        approved_by="prometheus-resolved",
-                        executed_at=now,
-                        execution_output="监控指标已恢复正常（Alertmanager resolved），自动核销该提案。",
-                        post_check_status="passed",
-                        post_check_detail="Alertmanager 确认关联告警已全部恢复。",
-                    )
-            self.db.add_audit_log(
-                actor="system",
-                event_type="incident_resolved",
-                incident_id=inc_id,
-                detail=f"全部关联告警均已恢复，事件 {inc_id} 自动关闭，MTTR = {mttr}s",
-            )
-            return inc_id
+            return inc_id if just_closed else None
 
         self.db.update_incident(inc_id, resolved_fingerprints=res_fps, updated_at=now)
         return None

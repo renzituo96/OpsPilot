@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -36,33 +36,38 @@ class DiagnosisReport(BaseModel):
     summary: str
     root_cause: str
     impact: str
-    confidence: float = Field(ge=0.0, le=1.0, default=0.85)
+    confidence: float = Field(ge=0.0, le=1.0, default=0.8)
     evidence: list[str] = Field(default_factory=list)
     matched_sops: list[str] = Field(default_factory=list)
-    recommended_action: str = "manual_escalation"
+    recommended_action: Literal["restart_container", "cleanup_docker_disk", "manual_escalation"] = (
+        "manual_escalation"
+    )
     recommended_target: str = ""
-    risk_level: str = "L2"
+    risk_level: str = "HIGH"
+    failure_class: str = "unknown"
     action_reason: str = ""
     manual_steps: list[str] = Field(default_factory=list)
     tool_traces: list[ToolCallTrace] = Field(default_factory=list)
-    engine_mode: str = "mock"
-    model_name: str = "opspilot-mock-v1"
+    model_name: str = ""
     diagnosis_duration_ms: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
 
 
-class ApprovalRequest(BaseModel):
-    operator: str = "sre-oncall"
-    comment: str = ""
-    expected_action: str | None = None
+class SilenceCreateRequest(BaseModel):
+    service: str = Field(default="*", description="服务/容器名，* 表示全局静默")
+    duration_minutes: int | None = Field(default=15, ge=1, le=10080)
+    starts_at: float | None = None
+    ends_at: float | None = None
+    reason: str = Field(default="发布维护窗口", max_length=300)
+    operator: str = Field(default="sre-oncall", max_length=64)
+
+
+class ResolveIncidentRequest(BaseModel):
+    operator: str = Field(default="sre-oncall", max_length=64)
+    comment: str = Field(default="人工确认业务已恢复", max_length=300)
 
 
 class PolicyUpdateRequest(BaseModel):
-    auto_remediate_l1: bool | None = None
-    l1_auto_actions: list[str] | None = None
-    operator: str = "sre-oncall"
-
-
-class ChatOpsCommandRequest(BaseModel):
-    text: str
-    operator: str = "chatops-sre"
-    push_reply: bool = False
+    auto_remediate_enabled: bool | None = None
+    operator: str = Field(default="sre-oncall", max_length=64)

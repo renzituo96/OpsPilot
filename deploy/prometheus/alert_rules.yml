@@ -1,20 +1,20 @@
 groups:
   - name: opspilot_business_probe_rules
     rules:
-      # 1. 业务外部黑盒探活失败（宕机 / 不可达 / 返回非 2xx 错误码）
+      # 1. 业务外部黑盒探活失败（FileSD 自动同步的 HTTP / TCP 目标，service + container 标签统一）
       - alert: ServiceProbeFailed
-        expr: probe_success == 0
-        for: 15s
+        expr: probe_success{service!="opspilot-backend"} == 0
+        for: 20s
         labels:
           severity: critical
           category: availability
         annotations:
-          summary: "业务服务 {{ $labels.service }} 外部探活失败（不可达或返回异常状态码）"
-          description: "Blackbox 连续 15 秒探测 {{ $labels.instance }} 失败，请检查容器状态、错误日志与上游依赖。"
+          summary: "业务服务 {{ $labels.service }} 外部探活失败（不可达或返回 5xx）"
+          description: "Blackbox 连续 20 秒探测 {{ $labels.instance }} 失败，请检查容器状态、错误日志与上游依赖。"
 
-      # 2. 业务外部接口响应过慢（端到端耗时超过 2s）
+      # 2. 业务接口响应过慢（warning 级延迟告警，转人工观察而非盲目重启）
       - alert: ServiceSlowResponse
-        expr: probe_duration_seconds > 2.0
+        expr: probe_duration_seconds{service!="opspilot-backend"} > 2.0
         for: 30s
         labels:
           severity: warning
@@ -25,9 +25,24 @@ groups:
 
   - name: opspilot_container_and_host_rules
     rules:
-      # 3. 容器 CPU 持续过高（cAdvisor 零代码自动采集宿主机全部容器）
+      # 3. 容器 CPU 持续过高（按容器配额或宿主机核数比例计算）
       - alert: ContainerHighCPU
-        expr: rate(container_cpu_usage_seconds_total{name!=""}[1m]) > 0.85
+        expr: |
+          (
+            (
+              rate(container_cpu_usage_seconds_total{name!="",name!~"opspilot-.*"}[1m])
+              / (container_spec_cpu_quota{name!="",name!~"opspilot-.*"} / container_spec_cpu_period{name!~"opspilot-.*"})
+            ) > 0.85
+            and container_spec_cpu_quota{name!="",name!~"opspilot-.*"} > 0
+          )
+          or
+          (
+            (
+              rate(container_cpu_usage_seconds_total{name!="",name!~"opspilot-.*"}[1m])
+              / scalar(count(node_cpu_seconds_total{mode="idle"}))
+            ) > 0.85
+            unless container_spec_cpu_quota{name!="",name!~"opspilot-.*"} > 0
+          )
         for: 30s
         labels:
           severity: warning
@@ -35,18 +50,18 @@ groups:
           container: "{{ $labels.name }}"
           category: cpu
         annotations:
-          summary: "容器 {{ $labels.name }} CPU 持续高负载"
-          description: "容器 {{ $labels.name }} 近 1 分钟 CPU 占用达到 {{ $value | printf \"%.2f\" }} 核，请排查热点进程或业务日志。"
+          summary: "容器 {{ $labels.name }} CPU 持续高负载（> 85%）"
+          description: "容器 {{ $labels.name }} 近 1 分钟 CPU 占配额/宿主机比例达到 {{ $value | humanizePercentage }}。"
 
-      # 4. 容器内存使用率过高（仅针对配置了内存限额的容器）
+      # 4. 容器内存使用率过高（针对配置了限额容器；未配限额容器由宿主机过载 TopN 定位兜底）
       - alert: ContainerHighMemory
         expr: |
           (
-            container_memory_working_set_bytes{name!=""}
+            container_memory_working_set_bytes{name!="",name!~"opspilot-.*"}
             /
-            container_spec_memory_limit_bytes{name!=""}
+            container_spec_memory_limit_bytes{name!="",name!~"opspilot-.*"}
           ) > 0.85
-          and container_spec_memory_limit_bytes{name!=""} > 0
+          and container_spec_memory_limit_bytes{name!="",name!~"opspilot-.*"} > 0
         for: 30s
         labels:
           severity: critical
@@ -59,7 +74,7 @@ groups:
 
       # 5. 容器触发 Linux OOM Killer
       - alert: ContainerOOMKilled
-        expr: increase(container_oom_events_total{name!=""}[5m]) > 0
+        expr: increase(container_oom_events_total{name!="",name!~"opspilot-.*"}[5m]) > 0
         for: 0s
         labels:
           severity: critical
@@ -68,7 +83,7 @@ groups:
           category: memory
         annotations:
           summary: "检测到容器 {{ $labels.name }} 触发 Linux OOM Killer"
-          description: "容器 {{ $labels.name }} 在最近 5 分钟内发生内存溢出被内核强杀（ExitCode=137）。"
+          description: "容器 {{ $labels.name }} 在最近 5 分钟内发生内存溢出被内核强杀。"
 
       # 6. 宿主机 CPU 过载
       - alert: HostHighCPUUsage
@@ -94,7 +109,7 @@ groups:
           summary: "云服务器宿主机可用内存不足（使用率 > 85%）"
           description: "宿主机 {{ $labels.instance }} 内存使用率达到 {{ $value | printf \"%.1f\" }}%。"
 
-      # 8. 宿主机根分区磁盘不足
+      # 8. 宿主机根分区磁盘不足（策略 B：AI 先自动清理 Docker 悬空缓存并复检，仍超阈值立即升级人工告警）
       - alert: HostRootDiskLow
         expr: (1 - (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})) * 100 > 85
         for: 30s

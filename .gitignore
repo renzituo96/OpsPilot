@@ -17,6 +17,10 @@ venv/
 # Runtime Data
 data/
 *.db
+*.db-wal
+*.db-shm
+*.sqlite3-wal
+*.sqlite3-shm
 *.sqlite3
 *.log
 

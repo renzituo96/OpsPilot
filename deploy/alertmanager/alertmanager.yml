@@ -3,10 +3,10 @@ global:
 
 route:
   receiver: "opspilot-webhook"
-  group_by: ["alertname", "service"]
+  group_by: ["service"]
   group_wait: 5s
-  group_interval: 15s
-  repeat_interval: 5m
+  group_interval: 30s
+  repeat_interval: 10m
 
 receivers:
   - name: "opspilot-webhook"

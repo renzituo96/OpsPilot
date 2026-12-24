@@ -1,0 +1,38 @@
+# ==============================================================================
+# OpsPilot 业务配置目录（业务接入与分级的唯一配置文件）
+#
+# 核心原则：
+#   1. 业务代码与业务 docker-compose.yml 完全不需要修改（不用加任何 Labels）。
+#   2. 本机 Docker 容器默认自动发现纳管；想定制某个业务时，只改本文件。
+#   3. 保存本文件后几秒内自动热加载生效，无需重启 OpsPilot，也无需重启业务容器。
+#
+# 每条服务的可用字段（按需填写，不写的字段走默认值/内置识别）：
+#   name        : 服务名（必填）——写业务容器名，或 docker-compose.yml 里的服务名（支持匹配同服务多副本）。
+#   container   : 指定绑定的容器名（可选）——当你想让 name 作为独立业务名展示、并绑定具体容器时填写。
+#   tier        : 业务分级（可选）——
+#                 stateless（普通业务，满足安全条件允许 AI 自动拉起/重启）
+#                 stateful （数据库/中间件，只告警绝不自动重启；不写也能通过官方镜像自动识别）
+#                 critical （核心业务，只告警绝不自动重启）
+#   probe_url   : 健康检查 URL（可选）——如 http://order-api:8080/health，结果权威（与 probe_port 二选一，优先用它）。
+#   probe_port  : 探测端口（可选）——未写 probe_url 时指定容器内部监听端口，如 8080 或 3306（不写则自动识别端口或原生健康检查）。
+#   owner       : 负责人/团队（可选）——如 订单组，告警卡片和 Prometheus 标签中会直接标明归属。
+#   managed     : 是否纳管（可选）——true（默认）或 false（设为 false 后该容器完全不监控、不告警、不重启）。
+#   log_exclude : 日志排除正则（可选）——忽略已知无害的报错日志关键词，避免误报日志风暴。
+#
+# 外部服务接入：如果某个服务不在本机 Docker 里（例如另一台机器上的 HTTP 接口），
+#               只需写一个带完整 probe_url 的条目（name 不与任何本机容器同名），系统也会自动探测它并纳入 Blackbox 监控，
+#               故障时只发人工告警，不会尝试对远端机器做容器操作。
+
+services:
+#  示例（去掉前面的 # 号即可启用）：
+#  - name: order-api
+#    tier: stateless
+#    probe_url: http://order-api:8080/health
+#    owner: 订单组
+#  - name: prod-mysql
+#    tier: stateful
+#    probe_port: 3306
+#    owner: DBA团队
+#  - name: one-shot-batch
+#    managed: false
+#    owner: 数据平台
