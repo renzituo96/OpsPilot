@@ -15,7 +15,7 @@ from app.api.routes import build_diagnosis_pipeline, build_router
 from app.config import Settings, settings
 from app.core.deduplicator import AlertDeduplicator
 from app.core.discovery import ServiceDiscovery
-from app.core.docker_watcher import DockerWatcher
+from app.core.docker_watcher import DockerWatcher, probe_endpoint
 from app.core.metrics import sync_metrics_from_store
 from app.db.database import Database
 from app.models import AlertItem
@@ -43,7 +43,6 @@ def create_app(cfg: Settings | None = None, enable_reconciler: bool = True) -> F
     toolset = InvestigationToolset(cfg=active_cfg, kb=kb, discovery=discovery)
     agent = DiagnosticAgent(cfg=active_cfg, toolset=toolset)
     notifier = Notifier(cfg=active_cfg, db=db)
-    remediator = RemediationEngine(db=db, cfg=active_cfg, notifier=notifier, discovery=discovery)
     docker_watcher = DockerWatcher(
         enable_log_watch=active_cfg.log_error_watch_enabled,
         log_error_threshold=active_cfg.log_error_storm_threshold,
@@ -52,6 +51,7 @@ def create_app(cfg: Settings | None = None, enable_reconciler: bool = True) -> F
         exclude_regex=active_cfg.log_error_exclude_regex,
         registry=discovery,
     )
+    remediator = RemediationEngine(db=db, cfg=active_cfg, notifier=notifier, discovery=discovery, watcher=docker_watcher)
 
     # 有界诊断线程池 + 事件级互斥锁（防雪崩与防重入）
     workers = max(1, int(active_cfg.diagnosis_workers))
@@ -82,6 +82,55 @@ def create_app(cfg: Settings | None = None, enable_reconciler: bool = True) -> F
                 pool.submit(run_diagnosis_pipeline, inc_id, force)
             except RuntimeError:
                 logger.debug("线程池已关闭，忽略任务提交 %s", inc_id)
+
+    def _reconcile_unsilenced_faults() -> list[str]:
+        """对维护静默期间被抑制的告警做解除对账：若目标仍处于故障状态立即补报，避免解除静默后无人知晓。"""
+        candidates = deduplicator.pop_unsilenced_replay_candidates()
+        if not candidates:
+            return []
+        local_containers: set[str] = set()
+        external_alerts: list[AlertItem] = []
+        from urllib.parse import urlparse as _urlparse
+
+        for ent in candidates:
+            svc = str(ent.get("service") or "")
+            cont = str(ent.get("container") or "")
+            aname = str(ent.get("alertname") or "")
+            if aname == "ContainerLogErrorStorm":
+                continue  # 日志洪峰不跨静默窗口补报陈旧日志
+            if cont and not discovery.is_external_service(svc):
+                local_containers.add(cont)
+            else:
+                yml = discovery.get_yaml_entry(svc)
+                purl = str(yml.get("probe_url") or "")
+                if purl:
+                    try:
+                        parsed = _urlparse(purl)
+                        scheme = (parsed.scheme or "http").lower()
+                        res = probe_endpoint(
+                            host=parsed.hostname or "",
+                            port=int(parsed.port or (443 if scheme == "https" else 80)),
+                            scheme=scheme,
+                            path=parsed.path or "/",
+                            timeout=2.0,
+                        )
+                        if not res.get("ok"):
+                            external_alerts.append(AlertItem(**ent["alert"]))
+                    except Exception:
+                        external_alerts.append(AlertItem(**ent["alert"]))
+        replayed: list[str] = []
+        if local_containers:
+            docker_watcher.reset_anomalies_for_containers(local_containers)
+            fresh_alerts = docker_watcher.scan_once()
+            if fresh_alerts:
+                res = handle_alerts(fresh_alerts)
+                replayed.extend(res.created_incidents)
+        if external_alerts:
+            res = handle_alerts(external_alerts)
+            replayed.extend(res.created_incidents)
+        if replayed:
+            logger.info("维护静默解除对账：对仍未恢复的故障补建/触发事件 %s", replayed)
+        return replayed
 
     def _send_recovery_quietly(inc_id: str, reason: str, source: str) -> None:
         inc = db.get_incident(inc_id)
@@ -131,6 +180,12 @@ def create_app(cfg: Settings | None = None, enable_reconciler: bool = True) -> F
                 verified = remediator.reconcile_manual_recovery()
                 if verified:
                     logger.info("自动恢复核销器感知人工修复已生效并闭环事件: %s", verified)
+
+                orphan_closed = remediator.reconcile_deleted_containers(min_quiet_seconds=20.0)
+                if orphan_closed:
+                    logger.info("已自动清理目标容器不存在的孤儿事件: %s", orphan_closed)
+
+                _reconcile_unsilenced_faults()
 
                 # 2) SOP 知识库热重载
                 reloaded = kb.reload_if_changed()
@@ -278,6 +333,7 @@ def create_app(cfg: Settings | None = None, enable_reconciler: bool = True) -> F
     application.state.executor_pool = pool
     application.state.run_diagnosis_pipeline = run_diagnosis_pipeline
     application.state.handle_alerts = handle_alerts
+    application.state.reconcile_unsilenced_faults = _reconcile_unsilenced_faults
 
     logger.info(
         "OpsPilot v4.0 初始化完成 (llm_configured=%s, model=%s, auto_heal=%s, watch=%s, events=%s, feishu_webhook=%s)",

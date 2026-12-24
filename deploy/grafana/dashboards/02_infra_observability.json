@@ -89,7 +89,7 @@
       },
       "targets": [
         {
-          "expr": "count(container_last_seen{name!=\"\"})",
+          "expr": "count((time() - container_last_seen{name!=\"\"}) < 45)",
           "refId": "A",
           "instant": true
         }

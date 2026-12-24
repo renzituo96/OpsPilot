@@ -87,7 +87,7 @@ curl -s http://127.0.0.1:8000/api/v1/services   # 纳管体检：探活状态、
 访问地址：
 - **Grafana 双大盘（唯一可视化入口）**：`http://<服务器IP>:3000`（默认首页即 AIOps 自愈总览大盘）
 - **Prometheus**：`http://127.0.0.1:9090`（仅本机回环绑定）
-- **OpsPilot REST API**：默认仅宿主机 `http://127.0.0.1:8000`（可通过 `BACKEND_BIND_IP` 调整；管理写接口支持 `X-OpsPilot-Token` 鉴权）
+- **OpsPilot REST API**：默认仅宿主机 `http://127.0.0.1:8000`（可通过 `BACKEND_BIND_IP` 调整；管理写接口及 Alertmanager 入站 `/api/v1/alerts/webhook` 均启用 `API_ADMIN_TOKEN` 鉴权，支持 `X-OpsPilot-Token` 请求头或 `Authorization: Bearer`；手动重诊断接口支持 `?dry_run=true` 仅刷新诊断报告而不执行任何处置或推送）
 
 > 详细接入与运维手册见 [部署与使用指南](docs/部署与使用指南.md) 与 [企业级优化实施方案](docs/企业级优化实施方案.md)。
 
@@ -105,7 +105,7 @@ curl -s http://127.0.0.1:8000/api/v1/services   # 纳管体检：探活状态、
 | `container` | `order-api-1` | 可选：显式绑定具体容器名（当 `name` 为独立业务别名时使用） |
 | `tier` | `stateless` / `stateful` / `critical` | `stateless` 允许护栏内自动重启；`stateful` 与 `critical` 强制仅高危告警 |
 | `probe_url` | `"http://my-api:8080/health"` | 指定权威业务健康接口（优先于端口探测） |
-| `probe_port` | `8080` | 未写 `probe_url` 时指定容器内部探测端口 |
+| `probe_port` | `8080` | 未写 `probe_url` 时指定容器内部探测端口（无状态业务 HTTP 优先 + 非协议异常 TCP 兜底，有状态默认 TCP） |
 | `owner` | `订单组` | 高危告警通知与 Prometheus 标签中标明归属团队 / 负责人 |
 | `managed` | `false` | 设为 `false` 彻底忽略该容器（不探活、不写 FileSD、不告警） |
 | `log_exclude` | `"healthcheck\|heartbeat"` | 忽略特定无害日志正则，避免日志风暴误报 |

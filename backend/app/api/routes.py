@@ -49,6 +49,7 @@ def build_diagnosis_pipeline(
         if not force and inc["status"] != "open":
             return
 
+        inc = dict(inc)
         silence = db.is_silenced(inc["service"], inc.get("container") or "")
         if silence is not None:
             db.resolve_incident(
@@ -56,6 +57,33 @@ def build_diagnosis_pipeline(
                 comment=f"处于维护静默窗口 {silence['id']}，不触发诊断与干预", source="silenced",
             )
             return
+
+        is_external = bool(remediator._is_external_incident(inc)) if hasattr(remediator, "_is_external_incident") else False
+        if is_external:
+            inc["external"] = True
+
+        # 生命周期前置守卫：本机容器目标已不存在时静默延迟/关闭事件，避免对已删除容器浪费 LLM 调用并误发 P1
+        if (
+            inc.get("container")
+            and not is_external
+            and inc.get("service") != "cloud-host"
+            and hasattr(remediator, "_inspect_container")
+            and hasattr(remediator, "_get_docker")
+            and remediator._get_docker() is not None
+        ):
+            c_now = remediator._inspect_container(str(inc["container"]))
+            if c_now is None:
+                age_s = time.time() - float(inc.get("created_at") or time.time())
+                if age_s >= 20.0:
+                    db.resolve_incident(
+                        incident_id, operator="lifecycle-guard",
+                        comment="诊断前确认目标容器已不存在（已删除/替换），跳过诊断与告警自动关单。", source="container-removed",
+                    )
+                db.add_audit_log(
+                    actor="system", event_type="container_missing_skipped", incident_id=incident_id,
+                    detail=f"目标容器 {inc['container']} 不存在（事件年龄 {age_s:.1f}s），未调用大模型且未触发告警。",
+                )
+                return
 
         db.update_incident(incident_id, status="diagnosing")
         db.add_audit_log(
@@ -86,7 +114,8 @@ def build_diagnosis_pipeline(
             latest = db.get_incident(incident_id) or inc
             if latest["status"] == "resolved":
                 return
-            remediator.handle_diagnosis(latest, report, force_notify=force)
+            # force 仅强制重算诊断与护栏动作，通知仍走分类去重（避免手动重诊断造成重复红卡/降级刷屏）
+            remediator.handle_diagnosis(latest, report, force_notify=False)
         except Exception as exc:
             logger.exception("事件 %s 大模型诊断/处置异常: %s", incident_id, exc)
             db.add_audit_log(
@@ -154,10 +183,39 @@ def build_router(
     def receive_alertmanager_webhook(
         payload: AlertmanagerWebhookPayload,
         background_tasks: BackgroundTasks,
+        x_opspilot_token: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        """接收 Prometheus Alertmanager 告警推送（唯一保留的机器入站 Webhook），完成静默过滤与降噪收敛。"""
+        """接收 Prometheus Alertmanager 告警推送，校验共享 Token（支持 X-OpsPilot-Token 或 Bearer Token）。"""
+        provided = x_opspilot_token
+        if not provided and authorization and authorization.strip().lower().startswith("bearer "):
+            provided = authorization.strip()[7:].strip()
+        _require_admin(provided)
+
         if not payload.alerts:
             return {"status": "ignored", "message": "Empty alerts payload"}
+
+        # 入口侧过滤显式 managed:false 或平台自保护对象（外部 URL 服务与宿主机告警不受影响）
+        disc = getattr(remediator, "discovery", None)
+        if disc is not None and hasattr(disc, "resolve_container_config"):
+            kept_alerts = []
+            for al in payload.alerts:
+                lbls = al.labels or {}
+                if str(lbls.get("external") or "").lower() in ("1", "true", "yes"):
+                    kept_alerts.append(al)
+                    continue
+                target_name = str(lbls.get("container") or lbls.get("service") or lbls.get("name") or "").strip()
+                if target_name and not target_name.startswith("cloud-host") and target_name != "cloud-host":
+                    try:
+                        sc = disc.resolve_container_config(target_name, labels=lbls, image=str(lbls.get("image") or ""))
+                        if not sc.get("managed", True) or str(sc.get("tier") or "") == "self":
+                            continue
+                    except Exception:
+                        pass
+                kept_alerts.append(al)
+            payload = payload.model_copy(update={"alerts": kept_alerts})
+            if not payload.alerts:
+                return {"status": "ignored", "message": "All alerts filtered by managed/self protection"}
 
         if handle_alerts is not None:
             result = handle_alerts(payload.alerts)
@@ -254,8 +312,9 @@ def build_router(
         limit: int = Query(default=30, ge=1, le=200),
     ) -> dict[str, Any]:
         items = db.list_incidents(limit=limit, status=status, active_only=active_only)
+        rem_map = db.list_remediations_batch([i["id"] for i in items], per_incident_limit=3)
         for item in items:
-            item["remediations"] = db.list_remediations(incident_id=item["id"], limit=3)
+            item["remediations"] = rem_map.get(item["id"], [])
         return {"items": items, "total": len(items)}
 
     @router.get("/incidents/{incident_id}")
@@ -273,6 +332,7 @@ def build_router(
     @router.post("/incidents/{incident_id}/diagnose")
     def trigger_re_diagnosis(
         incident_id: str,
+        dry_run: bool = Query(default=False, description="仅刷新 AI 诊断报告，不执行任何自动处置或推送通知"),
         x_opspilot_token: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _require_admin(x_opspilot_token)
@@ -281,6 +341,11 @@ def build_router(
             raise HTTPException(status_code=404, detail=f"事件 {incident_id} 不存在")
         if inc["status"] == "resolved":
             raise HTTPException(status_code=400, detail="事件已闭环，无需重复诊断")
+        if dry_run:
+            report = agent.diagnose(inc, db.list_raw_alerts(incident_id=incident_id, limit=20))
+            db.update_incident(incident_id, diagnosis=report.model_dump(), diagnosed_at=time.time())
+            db.add_audit_log(actor="sre-dry-run", event_type="diagnosis_dry_run", incident_id=incident_id, detail="仅重新诊断（dry_run=true），未执行处置与通知")
+            return {"status": "dry_run", "incident": db.get_incident(incident_id), "remediations": db.list_remediations(incident_id=incident_id, limit=5)}
         pipeline_fn(incident_id, True)
         return {
             "status": "ok",

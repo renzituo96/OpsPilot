@@ -14,3 +14,7 @@ receivers:
       - url: "http://opspilot-backend:8000/api/v1/alerts/webhook"
         send_resolved: true
         max_alerts: 20
+        http_config:
+          authorization:
+            type: Bearer
+            credentials: "__OPS_TOKEN__"

@@ -89,7 +89,7 @@ services:
     networks:
       - opspilot-net
 
-  # 4. Alertmanager 告警路由与 Webhook 推送
+  # 4. Alertmanager 告警路由与 Webhook 推送（启动时将 Token 渲染到容器内 /tmp 配置，入站 Webhook 鉴权防伪造）
   alertmanager:
     image: ${ALERTMANAGER_IMAGE:-prom/alertmanager:v0.27.0}
     container_name: opspilot-alertmanager
@@ -97,9 +97,11 @@ services:
     mem_limit: 96m
     ports:
       - "127.0.0.1:9093:9093"
+    environment:
+      - API_ADMIN_TOKEN=${API_ADMIN_TOKEN:-}
+    entrypoint: ["/bin/sh", "-c"]
     command:
-      - "--config.file=/etc/alertmanager/alertmanager.yml"
-      - "--storage.path=/alertmanager"
+      - "sed \"s|__OPS_TOKEN__|$${API_ADMIN_TOKEN}|g\" /etc/alertmanager/alertmanager.yml > /tmp/alertmanager.yml && exec /bin/alertmanager --config.file=/tmp/alertmanager.yml --storage.path=/alertmanager"
     volumes:
       - ./deploy/alertmanager:/etc/alertmanager:ro
     depends_on:

@@ -918,21 +918,26 @@ def test_silences_api_crud_and_suppression(tmp_path: Path):
     sil_id = r_s.json()["silence"]["id"]
 
     with _llm_patch(app):
+        # Webhook 入站鉴权：开启 admin token 后无 token 注入告警必须拒绝
+        r_unauth = client.post("/api/v1/alerts/webhook", json={"alerts": [{"status": "firing", "labels": {"alertname": "ContainerCrashed", "service": "deploy-web", "container": "deploy-web", "severity": "critical"}}]})
+        assert r_unauth.status_code == 403
+
+        auth_h = {"X-OpsPilot-Token": "admin-tok"}
         # 静默期间触发 deploy-web 崩溃 -> 不建事件、不重启、不告警
-        r = client.post("/api/v1/alerts/webhook", json={"alerts": [{"status": "firing", "labels": {"alertname": "ContainerCrashed", "service": "deploy-web", "container": "deploy-web", "severity": "critical"}}]})
+        r = client.post("/api/v1/alerts/webhook", headers=auth_h, json={"alerts": [{"status": "firing", "labels": {"alertname": "ContainerCrashed", "service": "deploy-web", "container": "deploy-web", "severity": "critical"}}]})
         body = r.json()
         assert body["created_incidents"] == [] and body["silenced_count"] == 1
         assert restarted == [] and started == []
 
         # 其他未静默服务不受影响
-        r_other = client.post("/api/v1/alerts/webhook", json={"alerts": [{"status": "firing", "labels": {"alertname": "ContainerCrashed", "service": "other-svc", "container": "other-svc", "severity": "critical"}}]})
+        r_other = client.post("/api/v1/alerts/webhook", headers=auth_h, json={"alerts": [{"status": "firing", "labels": {"alertname": "ContainerCrashed", "service": "other-svc", "container": "other-svc", "severity": "critical"}}]})
         assert len(r_other.json()["created_incidents"]) == 1
 
         assert len(client.get("/api/v1/silences?active_only=true").json()["items"]) == 1
         # 取消静默后恢复正常监测
         assert client.post(f"/api/v1/silences/{sil_id}/cancel", headers={"X-OpsPilot-Token": "admin-tok"}).status_code == 200
         assert client.get("/api/v1/silences?active_only=true").json()["total"] == 0
-        r2 = client.post("/api/v1/alerts/webhook", json={"alerts": [{"status": "firing", "labels": {"alertname": "ContainerCrashed", "service": "deploy-web", "container": "deploy-web", "severity": "critical"}}]})
+        r2 = client.post("/api/v1/alerts/webhook", headers=auth_h, json={"alerts": [{"status": "firing", "labels": {"alertname": "ContainerCrashed", "service": "deploy-web", "container": "deploy-web", "severity": "critical"}}]})
         assert len(r2.json()["created_incidents"]) == 1
         _wait_done(app.state.db, r2.json()["created_incidents"])
         assert "deploy-web" in started

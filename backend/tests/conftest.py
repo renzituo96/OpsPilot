@@ -16,6 +16,9 @@ os.environ["PROMETHEUS_TARGETS_DIR"] = str(_TMP / "targets")
 os.environ["SERVICES_CONFIG_FILE"] = str(_TMP / "nonexistent-services.yaml")
 os.environ["LLM_API_KEY"] = ""
 os.environ["FEISHU_WEBHOOK"] = ""
+# 显式隔离宿主目录可能存在的 .env（load_dotenv 不覆盖已存在环境变量），保证鉴权与工具轮次默认值与代码一致
+os.environ["API_ADMIN_TOKEN"] = ""
+os.environ["LLM_TOOL_ROUNDS"] = "1"
 
 
 @pytest.fixture(scope="session", autouse=True)

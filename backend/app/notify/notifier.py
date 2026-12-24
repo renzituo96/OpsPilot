@@ -392,14 +392,21 @@ class Notifier:
         target = safe_md(report.recommended_target or incident.get("container") or incident.get("service"), 50)
 
         if level == "P1":
-            title_prefix = "AI 自愈失败升级" if kind == "self_heal_failed" else "紧急故障告警"
+            if kind == "self_heal_failed":
+                title_prefix = "AI 自愈失败升级"
+            elif kind == "circuit_breaker":
+                title_prefix = "自愈冷却/熔断保护"
+            else:
+                title_prefix = "紧急故障告警"
             title = f"🔴【P1 紧急】{title_prefix} · {safe_md(incident.get('service'), 40)}"
             color, mention_policy = "red", "p1"
         else:
             title = f"🟠【P2 重要】异常需人工处置 · {safe_md(incident.get('service'), 40)}"
             color, mention_policy = "orange", "p2"
 
-        if kind == "self_heal_failed" or failure_detail:
+        if kind == "circuit_breaker":
+            act_detail = f"已拦截自动变更（{safe_md(escalation_reason or '触发冷却/熔断保护', 130)}）"
+        elif kind == "self_heal_failed" or failure_detail:
             act_detail = f"已尝试自动修复（{target}）但复检未通过：{safe_md(failure_detail, 160)}；已停止自动重试"
         else:
             reason_short = escalation_reason if escalation_reason and escalation_reason not in (report.root_cause or "") else "按安全策略交由人工处置"

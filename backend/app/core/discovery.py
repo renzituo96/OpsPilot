@@ -12,6 +12,7 @@ import yaml
 
 from app.config import Settings
 from app.core.docker_watcher import (
+    COMMON_HTTP_PORTS,
     extract_container_endpoints,
     get_self_network_context,
     inspect_container_summary,
@@ -48,6 +49,12 @@ class ServiceDiscovery:
         self._net_driver_cache: dict[str, str] = {}
         self._ensured_net_attach: set[tuple[str, str]] = set()
         self._self_container_id: str | None = None
+        self._origin_net_names: set[str] = set()
+        self._origin_captured: bool = False
+        self._self_net_names: set[str] = set()
+        self._bb_net_names: set[str] = set()
+        self._protocol_hints: dict[tuple[str, int], str] = {}
+        self._last_external_names: set[str] = set()
         self._last_result: dict[str, Any] = {"services": [], "synced_at": 0.0, "filesd": {}}
 
     def _get_docker(self):
@@ -174,6 +181,16 @@ class ServiceDiscovery:
             "log_exclude": str(yml.get("log_exclude") or "").strip(),
         }
 
+    def record_probe_protocol(self, host: str, port: int, result: dict[str, Any]) -> None:
+        """根据真实探测结果记录端点协议，供 FileSD 将非 HTTP 端口留在 TCP、确认的 HTTP 非标端口纳入 HTTP 黑盒。"""
+        if not host or int(port or 0) <= 0:
+            return
+        proto = str(result.get("protocol") or "").lower()
+        if result.get("status_code") is not None or proto in ("http", "https"):
+            self._protocol_hints[(str(host), int(port))] = "http"
+        elif result.get("ok") and proto in ("tcp", "tcp-fallback"):
+            self._protocol_hints[(str(host), int(port))] = "tcp"
+
     # --- 网络自动可达接入（仅将 OpsPilot 自身与 Blackbox 接入业务所在 bridge 网络，绝不修改业务容器） ---
 
     def _network_driver(self, client: Any, net_id: str, net_name: str) -> str:
@@ -214,17 +231,22 @@ class ServiceDiscovery:
                 except Exception:
                     continue
 
-            my_nets: set[str] = set()
-            if self._self_container_id:
-                try:
-                    me.reload()
-                    my_nets = set((((me.attrs or {}).get("NetworkSettings") or {}).get("Networks")) or {})
-                except Exception:
-                    my_nets = set()
-
-            bb_nets: set[str] = set()
-            if bb_client_obj is not None:
-                bb_nets = set((((bb_client_obj.attrs or {}).get("NetworkSettings") or {}).get("Networks")) or {})
+            if not self._self_net_names:
+                if self._self_container_id:
+                    try:
+                        self._self_net_names = set((((me.attrs or {}).get("NetworkSettings") or {}).get("Networks")) or {})
+                    except Exception:
+                        self._self_net_names = set()
+                if bb_client_obj is not None:
+                    try:
+                        self._bb_net_names = set((((bb_client_obj.attrs or {}).get("NetworkSettings") or {}).get("Networks")) or {})
+                    except Exception:
+                        self._bb_net_names = set()
+            my_nets = self._self_net_names
+            bb_nets = self._bb_net_names
+            if not self._origin_captured:
+                self._origin_net_names = set(my_nets)
+                self._origin_captured = True
 
             # 收集所有纳管业务容器所在的网络
             candidate_networks: dict[str, tuple[str, str]] = {}
@@ -241,7 +263,7 @@ class ServiceDiscovery:
                         continue
                     nets = ((attrs.get("NetworkSettings") or {}).get("Networks")) or {}
                     for net_name, nc in nets.items():
-                        if net_name in ("host", "none"):
+                        if net_name in ("host", "none", "bridge"):
                             continue
                         net_id = str((nc or {}).get("NetworkID") or "")
                         if net_name and net_name not in candidate_networks:
@@ -288,6 +310,26 @@ class ServiceDiscovery:
                             self._ensured_net_attach.add((net_id or net_name, bb_id))
                     else:
                         logger.debug("自动接入网络 %s 跳过: %s", net_name, exc)
+
+            # 回收 OpsPilot 自动加入但当前已无纳管业务容器的业务网络（仅清理非原始网络的自动挂载）
+            candidate_names = set(candidate_networks.keys())
+            for stale_net in list((my_nets | bb_nets) - self._origin_net_names - candidate_names):
+                if stale_net in ("host", "none", "bridge"):
+                    continue
+                try:
+                    net_obj = client.networks.get(stale_net)
+                    disconnect_fn = getattr(net_obj, "disconnect", None)
+                    if callable(disconnect_fn):
+                        if self._self_container_id and stale_net in my_nets:
+                            disconnect_fn(self._self_container_id, force=True)
+                            my_nets.discard(stale_net)
+                            self._ensured_net_attach.discard((getattr(net_obj, "id", "") or stale_net, self._self_container_id))
+                        if bb_id and stale_net in bb_nets:
+                            disconnect_fn(bb_id, force=True)
+                            bb_nets.discard(stale_net)
+                        logger.info("业务网络 %s 已无纳管业务容器，已自动解绑 OpsPilot/Blackbox 网络挂载", stale_net)
+                except Exception as exc:
+                    logger.debug("自动解绑业务网络 %s 跳过: %s", stale_net, exc)
             _ = attached_any
 
     # --- 发现 + 探活体检 + FileSD 同步 ---
@@ -315,7 +357,7 @@ class ServiceDiscovery:
         http_items: list[dict[str, Any]] = []
         tcp_items: list[dict[str, Any]] = []
         name = svc_rec["container"]
-        if not svc_rec["managed"] or svc_rec["tier"] == TIER_SELF:
+        if not svc_rec["managed"] or svc_rec["tier"] == TIER_SELF or not svc_rec.get("running", True):
             return http_items, tcp_items
 
         labels_out = {
@@ -358,19 +400,30 @@ class ServiceDiscovery:
             port = int(ep.get("port") or 0)
             if port in seen_ports:
                 continue
-            scheme = ep.get("scheme", "tcp")
+            raw_scheme = ep.get("scheme", "tcp")
             if ep.get("explicit") and svc_rec.get("probe_url"):
+                scheme = raw_scheme
                 url = str(ep["url"])
                 target = (
                     self._rewrite_url_host_for_filesd(url, name, preferred_ip, container_ips)
                     if scheme in ("http", "https")
                     else f"{preferred_ip if host_is_local(ep, container_ips, name) else ep['host']}:{port}"
                 )
-            elif ep.get("direct"):
-                target = str(ep["url"]) if scheme in ("http", "https") else f"{ep['host']}:{port}"
             else:
-                # 非直连候选仅在完全没有容器 IP 时兜底（host 网络模式等）
-                if preferred_ip:
+                # 非 probe_url 端口：白名单 HTTP 端口默认 HTTP；非标端口未确认协议前先用 TCP 保底，
+                # 待 Watcher 主动探活确认协议后再按真实协议分流，避免对裸 TCP 服务误发 HTTP 探测
+                hint = self._protocol_hints.get((str(ep.get("host") or ""), port))
+                if raw_scheme in ("http", "https"):
+                    if port in COMMON_HTTP_PORTS:
+                        file_scheme = "http"
+                    elif hint == "http":
+                        file_scheme = "http"
+                    else:
+                        file_scheme = "tcp"
+                else:
+                    file_scheme = "tcp"
+                scheme = file_scheme
+                if not ep.get("direct") and preferred_ip:
                     continue
                 target = str(ep["url"]) if scheme in ("http", "https") else f"{ep['host']}:{port}"
 
@@ -464,7 +517,7 @@ class ServiceDiscovery:
             if is_managed_business:
                 managed_count += 1
                 h, t = self._build_filesd_targets(
-                    {"container": name, **svc}, attrs, shared_nets, host_gw
+                    {"container": name, "running": info["running"], **svc}, attrs, shared_nets, host_gw
                 )
                 http_items.extend(h)
                 tcp_items.extend(t)
@@ -482,6 +535,14 @@ class ServiceDiscovery:
                             probe_port=int(svc.get("probe_port") or 0),
                             timeout=2.0,
                         )
+                        if probe_res.get("strategy") == "port_probe" and not probe_res.get("endpoints"):
+                            probe_res = {**probe_res, "ok": None, "strategy": "no_endpoint_detected"}
+                        else:
+                            res_list = probe_res.get("results") or []
+                            ep_list = probe_res.get("endpoints") or []
+                            for r_i, res_i in enumerate(res_list):
+                                ep_i = ep_list[r_i] if r_i < len(ep_list) else {}
+                                self.record_probe_protocol(str(ep_i.get("host") or ""), int(ep_i.get("port") or 0), res_i)
                     except Exception as exc:
                         probe_res = {"ok": False, "strategy": "error", "primary": {"error": str(exc)}}
                 else:
@@ -573,7 +634,7 @@ class ServiceDiscovery:
             owner = str(entry.get("owner") or "").strip()
 
             if managed:
-                labels_out: dict[str, str] = {"service": ext_name, "env": "production", "tier": tier}
+                labels_out: dict[str, str] = {"service": ext_name, "env": "production", "tier": tier, "external": "true"}
                 if owner:
                     labels_out["owner"] = owner
                 http_items.append({"targets": [probe_url], "labels": labels_out})
@@ -616,7 +677,19 @@ class ServiceDiscovery:
                     "check_status": ("IGNORED" if not managed else ("PROBE_FAIL" if probe and probe_ok is False else "OK")),
                 }
             )
+        self._last_external_names = {str(r["service"]) for r in records if r.get("managed")}
         return http_items, records
+
+    def is_external_service(self, name: str) -> bool:
+        if not name:
+            return False
+        if name in self._last_external_names:
+            return True
+        local_names = {s.get("service") for s in (self._last_result.get("services") or []) if not s.get("external")}
+        if name in local_names:
+            return False
+        yml = self.get_yaml_entry(name)
+        return bool(yml and str(yml.get("name") or "") == name and yml.get("probe_url") and not yml.get("container"))
 
     def get_cached_services(self) -> dict[str, Any]:
         return self._last_result

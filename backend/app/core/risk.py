@@ -181,7 +181,8 @@ def is_self_container(
     labels: dict[str, str] | None = None,
 ) -> bool:
     low = (name or "").strip().lower()
-    if low in SELF_INFRA_NAMES or low.startswith("opspilot-"):
+    # 精确匹配平台组件名或 compose 项目标签，避免业务容器恰好以 opspilot- 开头被永久误判豁免
+    if low in SELF_INFRA_NAMES:
         return True
     lbls = labels or {}
     if str(lbls.get("com.docker.compose.project", "")).lower() == "opspilot" and (
@@ -246,7 +247,11 @@ def classify_alert_level(
     if fclass == "host_disk":
         return "P1"
 
-    # 4) P3 关注苗头：服务仍可用（warning 级），仅响应变慢或纯日志报错增多，且不是硬错/上游故障
+    # 4) 正常退出/人工停机：即使被外部探活以 critical 级别上报，也只作 P3 关注提醒（不 @all、不触发 P1 红卡）
+    if fclass == "clean_stop":
+        return "P3"
+
+    # 5) P3 关注苗头：服务仍可用（warning 级），仅响应变慢或纯日志报错增多，且不是硬错/上游故障
     if (
         severity == "warning"
         and alert_names

@@ -3,6 +3,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from typing import Any
 
 from app.config import Settings
 from app.core.metrics import (
@@ -30,6 +31,11 @@ def normalize_service_and_container(labels: dict[str, str]) -> tuple[str, str, s
     category = labels.get("category", "")
     raw_service = str(labels.get("service") or "").strip()
     raw_container = str(labels.get("container") or labels.get("name") or "").strip()
+
+    # 外部 HTTP 服务（services.yaml 纯 URL 条目经 FileSD/Blackbox 上报）：保持 container 为空，避免被当作本机同名容器取证
+    is_external = str(labels.get("external") or "").strip().lower() in ("1", "true", "yes") or str(labels.get("image") or "") == "external-url"
+    if is_external:
+        return raw_service or raw_container or "unknown-external", "", alertname
 
     is_host = (
         alertname.startswith("Host")
@@ -87,6 +93,8 @@ class AlertDeduplicator:
         self.discovery = discovery
         # 进程级收敛互斥锁：消除多 Webhook 线程/巡检线程并发时的“检查后插入”竞态与计数丢失
         self._process_lock = threading.RLock()
+        # 记录被维护静默抑制的活跃告警，供静默解除后由后台控制器核对仍未恢复并补报
+        self._silenced_pending: dict[str, dict[str, Any]] = {}
 
     def process_alerts(self, alerts: list[AlertItem]) -> AlertProcessResult:
         with self._process_lock:
@@ -114,6 +122,10 @@ class AlertDeduplicator:
 
                 # 1) 恢复信号优先处理（即使处于静默窗口也允许恢复闭环）
                 if status == "resolved":
+                    for skey in list(self._silenced_pending.keys()):
+                        ent = self._silenced_pending.get(skey) or {}
+                        if ent.get("service") == service and (not container or ent.get("container") in (container, service)) and ent.get("alertname") == alertname:
+                            self._silenced_pending.pop(skey, None)
                     inc_id = self._handle_resolved(
                         fp=fp, alertname=alertname, service=service, container=container,
                         severity=severity, summary=summary, description=description,
@@ -126,6 +138,16 @@ class AlertDeduplicator:
                 # 2) 发布维护窗口静默检查：抑制新建事件与告警打扰（不触发 AI 与自愈）
                 silence = self.db.is_silenced(service, container)
                 if silence is not None:
+                    skey = f"{service}|{container}|{alertname}"
+                    self._silenced_pending[skey] = {
+                        "key": skey,
+                        "service": service,
+                        "container": container,
+                        "alertname": alertname,
+                        "alert": alert.model_dump(),
+                        "labels": labels,
+                        "last_ts": now,
+                    }
                     silenced_count += 1
                     self.db.insert_raw_alert(
                         {
@@ -215,9 +237,15 @@ class AlertDeduplicator:
                     reactivated_for_upgrade = False
                     if (
                         cur_status == "escalated"
-                        and existing.get("alert_level") == "P3"
                         and severity == "critical"
                         and category in ("availability", "http_5xx", "memory")
+                        and (
+                            existing.get("alert_level") == "P3"
+                            or (
+                                is_new_type
+                                and (now - float(existing.get("diagnosed_at") or existing.get("created_at") or 0)) >= 10.0
+                            )
+                        )
                     ):
                         fields["status"] = "open"
                         reactivated_for_upgrade = True
@@ -261,6 +289,8 @@ class AlertDeduplicator:
                     if (cur_status == "open" or reactivated_for_upgrade) and inc_id not in converged and inc_id not in created:
                         converged.append(inc_id)
                 else:
+                    # 已正常投递的告警清理对应的静默待补报缓存，防止解除静默时重复回放
+                    self._silenced_pending.pop(f"{service}|{container}|{alertname}", None)
                     inc_id = f"INC-{time.strftime('%m%d%H%M')}-{uuid.uuid4().hex[:4].upper()}"
                     self.db.create_incident(
                         {
@@ -321,6 +351,22 @@ class AlertDeduplicator:
                 silenced_count=silenced_count,
             )
 
+
+    def pop_unsilenced_replay_candidates(self) -> list[dict[str, Any]]:
+        """取出已经不再处于静默窗口内的被抑制告警（并清除缓存，由调用方确认实时仍故障后再回放投递）。"""
+        out: list[dict[str, Any]] = []
+        with self._process_lock:
+            now = time.time()
+            for skey, ent in list(self._silenced_pending.items()):
+                # 超过 6 小时的陈旧抑制记录自动淘汰
+                if now - float(ent.get("last_ts") or 0) > 6 * 3600:
+                    self._silenced_pending.pop(skey, None)
+                    continue
+                service = str(ent.get("service") or "")
+                container = str(ent.get("container") or "")
+                if self.db.is_silenced(service, container) is None:
+                    out.append(self._silenced_pending.pop(skey))
+            return out
 
     def _handle_resolved(
         self,

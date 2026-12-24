@@ -55,7 +55,10 @@ SYSTEM_PROMPT = """你是 OpsPilot 企业级资深 SRE 根因诊断专家。
    - `cleanup_docker_disk`：宿主机磁盘水位告警（`HostRootDiskLow`）或磁盘写满（`failure_class="host_disk"`），系统将先自动安全清理 Docker 悬空镜像与构建缓存并复检。
    - `manual_escalation`：有状态数据库/中间件（`failure_class="stateful"`）、宿主机 CPU/内存资源过载（`host_resource`）、上游依赖宕机（`upstream`）、代码/配置硬错（`hard_error`）、ExitCode=0 人工正常停止（`clean_stop`）、证据不足无法确定根因（`low_confidence`）。
 4. **置信度诚实校准**：证据链闭环且无矛盾时给 0.85~0.93；存在不确定性时给 < 0.75（低于 0.75 系统会转人工，严禁为了触发自动重启虚报置信度）。
-5. **输出格式**：仅输出符合要求的 JSON 对象（不要 Markdown 代码块），字段如下：
+5. **批量同质崩溃校准**：多个无状态容器在同一窗口非零退出（oom_killed=false、日志无硬错、宿主机水位正常）通常是同一外部冲击同时波及多个实例，并非“非故障证据不足”；只要单实例证据明确符合无状态可控自愈条件，单实例置信度仍应给 0.85~0.90 并推荐 restart_container 及时止损，不要仅因多实例同时异常统一压到 0.75 以下。
+6. **外部 URL 服务识别**：若上下文说明目标为外部 HTTP URL 服务（非本机 Docker 容器），根因必须围绕 HTTP 状态码/超时/网络不可达分析，严禁把本机查询同名容器返回 Docker 404 误判为“容器被人为删除”。
+7. **重诊断一致性**：若上下文提供【上一轮诊断参考】且本轮实时证据无实质新增或矛盾，请维持一致的 failure_class 与 recommended_action，避免无依据的结论漂移。
+8. **输出格式**：仅输出符合要求的 JSON 对象（不要 Markdown 代码块），字段如下：
 {
   "summary": "一句话核心结论（≤60字）",
   "root_cause": "精炼根因分析（80~200字，明确区分自身/上游依赖/硬错误）",
@@ -227,7 +230,15 @@ class DiagnosticAgent:
         alert_text = " ".join(alert_names) + " " + incident.get("title", "") + " " + incident.get("category", "")
         alert_low = alert_text.lower()
 
-        is_host = service == "cloud-host" or not container
+        is_external = bool(incident.get("external"))
+        if not is_external:
+            disc = getattr(self.toolset, "discovery", None)
+            if disc is not None and hasattr(disc, "is_external_service"):
+                try:
+                    is_external = bool(disc.is_external_service(service))
+                except Exception:
+                    is_external = False
+        is_host = (service == "cloud-host" or not container) and not is_external
         is_disk = "disk" in alert_low or incident.get("category") == "disk"
         is_down = any(k in alert_low for k in ("down", "probe", "crash", "stopped", "unreachable", "unhealthy", "restarting")) or incident.get("category") == "availability"
         is_mem = "mem" in alert_low or "oom" in alert_low or incident.get("category") == "memory"
@@ -250,7 +261,15 @@ class DiagnosticAgent:
             ("sop", "search_sop_knowledge", {"query": alert_text, "top_k": 2}),
             ("prom", "query_prometheus", {"promql": promql}),
         ]
-        if container and not is_host:
+        if is_external:
+            probe_url = str(incident.get("external_probe_url") or "").strip()
+            if not probe_url:
+                disc = getattr(self.toolset, "discovery", None)
+                if disc is not None and hasattr(disc, "get_yaml_entry"):
+                    probe_url = str(disc.get_yaml_entry(service).get("probe_url") or "").strip()
+            if probe_url:
+                specs.append(("probe", "probe_service", {"target": probe_url}))
+        elif container and not is_host:
             specs.append(("status", "get_container_status", {"container_name": container}))
             specs.append(("logs", "get_container_logs", {"container_name": container, "tail": 50}))
             specs.append(("probe", "probe_service", {"target": container}))
@@ -315,7 +334,7 @@ class DiagnosticAgent:
         return traces, matched_sops, {
             "flags": {
                 "is_host": is_host, "is_disk": is_disk, "is_down": is_down,
-                "is_mem": is_mem, "is_5xx": is_5xx,
+                "is_mem": is_mem, "is_5xx": is_5xx, "is_external": is_external,
             },
             "slots": results_by_slot,
             "prefetched_items": prefetched_items,
@@ -339,16 +358,35 @@ class DiagnosticAgent:
             }
             for a in raw_alerts[:8]
         ]
+        extra_notes: list[str] = []
+        if bundle["flags"].get("is_external"):
+            extra_notes.append(
+                "【服务形态特别说明】本事件为 services.yaml 声明的外部 HTTP URL 服务（不是本机 Docker 容器，incident.container 为空）。"
+                "请直接基于 probe_success 指标、probe_service 对目标 URL 的真实 HTTP 探测状态码/超时/错误以及告警描述下结论；"
+                "严禁将本机 Docker 查无同名容器误判为“容器被删除”，处置建议仅需人工检查该外部 URL 服务或网络，绝不推荐重启容器。"
+            )
+        prev_diag = incident.get("diagnosis") if isinstance(incident.get("diagnosis"), dict) else None
+        if prev_diag and prev_diag.get("failure_class"):
+            extra_notes.append(
+                f"【上一轮诊断参考】failure_class={prev_diag.get('failure_class')}，recommended_action={prev_diag.get('recommended_action')}，"
+                f"confidence={prev_diag.get('confidence')}，summary={str(prev_diag.get('summary') or '')[:120]}。若本轮证据无实质新增请保持一致结论。"
+            )
+        container_desc = (
+            "外部 HTTP URL 服务（无本机容器）"
+            if bundle["flags"].get("is_external")
+            else (incident.get("container") or "无（宿主机告警）")
+        )
         user_msg = (
             f"请对以下已收敛的运维故障事件完成根因诊断并输出 JSON 报告：\n"
             f"- Incident ID: {incident['id']}\n"
-            f"- Service: {incident['service']} / Container: {incident.get('container') or '无（宿主机告警）'}\n"
+            f"- Service: {incident['service']} / Container: {container_desc}\n"
             f"- Severity: {incident['severity']} / Category: {incident['category']} / Tier: {incident.get('tier') or '未标注'}\n"
             f"- 收敛原始告警数: {incident['raw_alert_count']} / 告警集合: {', '.join(incident.get('alert_names', []))}\n"
             f"- 代表性告警: {json.dumps(alert_briefs, ensure_ascii=False)}\n\n"
             f"【已并发预采集的 L0 真实只读证据】\n{json.dumps(bundle['prefetched_items'], ensure_ascii=False)}\n\n"
             f"【同机上下游关联与宿主机水位/TopN 快照 host_correlation】\n{json.dumps(bundle.get('host_correlation') or {}, ensure_ascii=False)}\n\n"
-            f"若证据充分请直接给出最终结论；仅在确需补充其他指标或日志时再调用只读工具。"
+            + ("\n".join(extra_notes) + "\n\n" if extra_notes else "")
+            + "若证据充分请直接给出最终结论；仅在确需补充其他指标或日志时再调用只读工具。"
         )
 
         messages: list[dict[str, Any]] = [

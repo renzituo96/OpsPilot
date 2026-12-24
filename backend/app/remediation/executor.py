@@ -1,4 +1,5 @@
 import logging
+import re
 import shutil
 import threading
 import time
@@ -57,12 +58,14 @@ class RemediationEngine:
         docker_client: Any = None,
         notifier: Notifier | None = None,
         discovery: Any = None,
+        watcher: Any = None,
     ):
         self.db = db
         self.cfg = cfg
         self._docker_client = docker_client
         self.notifier = notifier
         self.discovery = discovery
+        self.watcher = watcher
         self._target_locks_guard = threading.Lock()
         self._target_locks: dict[str, threading.Lock] = {}
         self._reconcile_lock = threading.Lock()
@@ -160,15 +163,34 @@ class RemediationEngine:
 
     # --- 主入口：诊断后的二分处置 ---
 
+    def _is_external_incident(self, inc: dict[str, Any]) -> bool:
+        if inc.get("external"):
+            return True
+        if self.discovery is not None and hasattr(self.discovery, "is_external_service"):
+            try:
+                return bool(self.discovery.is_external_service(str(inc.get("service") or "")))
+            except Exception:
+                return False
+        return False
+
     def handle_diagnosis(
         self, incident: dict[str, Any], report: DiagnosisReport, *, force_notify: bool = False
     ) -> dict[str, Any]:
-        inc = self.db.get_incident(incident["id"]) or incident
+        inc = dict(self.db.get_incident(incident["id"]) or incident)
         if inc.get("status") == "resolved":
             return {"skipped": "incident_already_resolved"}
+        if self._is_external_incident(inc):
+            inc["external"] = True
 
         target = str(inc.get("container") or report.recommended_target or inc["service"])
-        cinfo = self._inspect_container(target) if target and inc.get("container") else None
+        cinfo = self._inspect_container(target) if target and inc.get("container") and not inc.get("external") else None
+        # 容器目标在诊断完成时已不存在：静默按容器移除关闭，绝不升级假 P1
+        if inc.get("container") and not inc.get("external") and inc.get("service") != "cloud-host" and cinfo is None:
+            self.db.resolve_incident(
+                inc["id"], operator="lifecycle-guard",
+                comment="诊断处置前确认目标容器已不存在（已删除或替换），自动关闭事件且不做变更。", source="container-removed",
+            )
+            return {"skipped": "container_missing"}
 
         decision = assess_remediation_decision(
             incident=inc,
@@ -186,11 +208,13 @@ class RemediationEngine:
                 decision.target = "docker-host"
                 decision.failure_class = "host_disk"
                 decision.reason = "容器日志出现磁盘写满，转入策略 B 自动清理 Docker 无用缓存。"
+                report = report.model_copy(update={"failure_class": "host_disk", "recommended_action": "cleanup_docker_disk"})
             elif futile:
                 decision.decision = DECISION_ESCALATE
                 decision.action = "manual_escalation"
                 decision.reason = f"执行前二次复核发现重启无效硬错误（{futile}），取消自动重启并告警。"
                 decision.failure_class = "hard_error"
+                report = report.model_copy(update={"failure_class": "hard_error", "recommended_action": "manual_escalation"})
 
         if decision.decision == DECISION_ESCALATE or decision.action == "manual_escalation":
             return self._escalate(
@@ -355,6 +379,25 @@ class RemediationEngine:
         new_rank = LEVEL_RANK.get(new_level, 2)
         now = time.time()
 
+        # 在写入本轮审计前统计此前已经升级过的通知类别，用于“按类别去重”而非仅按颜色数字比较
+        prior_notified_kinds: set[str] = set()
+        try:
+            for log_row in self.db.list_audit_logs(incident_id=inc_id, limit=100):
+                et = log_row.get("event_type")
+                if et not in ("self_heal_escalated", "incident_escalated"):
+                    continue
+                m = re.search(r"（([^）]+)）", str(log_row.get("detail") or ""))
+                if m:
+                    prior_notified_kinds.add(m.group(1))
+                else:
+                    prior_notified_kinds.add("self_heal_failed" if et == "self_heal_escalated" else "high_risk")
+        except Exception:
+            pass
+        already_kind_notified = kind in prior_notified_kinds
+        # 通知规则：等级上升必发；同等级首次出现的新通知类型（如 high_risk P1 后发生自愈失败 self_heal_failed）也必发；
+        # 纯同级重复与降级通知抑制（force_notify 仅用于后端重启断点恢复等显式运维兜底场景）。
+        should_notify = bool(force_notify or new_rank > prev_rank or (not already_kind_notified and new_rank >= prev_rank))
+
         if remediation_row is None:
             remediation_row = self.db.create_remediation(
                 {
@@ -391,8 +434,8 @@ class RemediationEngine:
 
         fresh_inc = self.db.get_incident(inc_id) or inc_before
         notified = False
-        # 同级/降级重复抑制；首次或更高等级升级（P3->P2/P1、P2->P1）必定推送一次
-        if self.notifier is not None and (force_notify or new_rank > prev_rank):
+        # 同级同类别重复与降级抑制；新升级类别或更高等级必定推送一次
+        if self.notifier is not None and should_notify:
             if new_level == "P3":
                 notified = self.notifier.send_attention_notice(fresh_inc, report, reason=reason)
             else:
@@ -401,7 +444,7 @@ class RemediationEngine:
                     report,
                     escalation_reason=reason,
                     failure_detail=failure_detail,
-                    kind="self_heal_failed" if kind == "self_heal_failed" else "high_risk",
+                    kind=kind if kind in ("self_heal_failed", "circuit_breaker", "high_risk") else "high_risk",
                 )
         return {
             "decision": "escalate",
@@ -558,26 +601,32 @@ class RemediationEngine:
         if client is None:
             return self._fail_restart_with_escalation(inc, report, target, "Docker Socket 不可用。", rem)
 
+        if self.watcher is not None and hasattr(self.watcher, "mark_self_operation"):
+            self.watcher.mark_self_operation(target, duration=120.0)
         try:
-            c_obj = client.containers.get(target)
-            c_obj.reload()
-            running_before = pre_info.get("running")
-            if running_before and str(c_obj.status) == "running":
-                c_obj.restart(timeout=10)
-                exec_msg = f"已通过 Docker API 对运行中容器 `{target}` 执行优雅重启（timeout=10s）。"
-            else:
-                c_obj.start()
-                exec_msg = f"已拉起原状态为 `{pre_info.get('status')}` 的无状态容器 `{target}`（docker start）。"
-        except Exception as exc:
-            return self._fail_restart_with_escalation(inc, report, target, f"调用 Docker 重启/拉起接口失败: {exc}", rem)
+            try:
+                c_obj = client.containers.get(target)
+                c_obj.reload()
+                running_before = pre_info.get("running")
+                if running_before and str(c_obj.status) == "running":
+                    c_obj.restart(timeout=10)
+                    exec_msg = f"已通过 Docker API 对运行中容器 `{target}` 执行优雅重启（timeout=10s）。"
+                else:
+                    c_obj.start()
+                    exec_msg = f"已拉起原状态为 `{pre_info.get('status')}` 的无状态容器 `{target}`（docker start）。"
+            except Exception as exc:
+                return self._fail_restart_with_escalation(inc, report, target, f"调用 Docker 重启/拉起接口失败: {exc}", rem)
 
-        delay = max(0, min(float(self.cfg.post_check_delay_seconds), 30.0))
-        if delay > 0:
-            time.sleep(delay)
+            delay = max(0, min(float(self.cfg.post_check_delay_seconds), 30.0))
+            if delay > 0:
+                time.sleep(delay)
 
-        post_ok, post_detail = self._post_check_container(
-            target, pre_restart_count=pre_rc, restart_started_ts=restart_ts
-        )
+            post_ok, post_detail = self._post_check_container(
+                target, pre_restart_count=pre_rc, restart_started_ts=restart_ts
+            )
+        finally:
+            if self.watcher is not None and hasattr(self.watcher, "clear_self_operation"):
+                self.watcher.clear_self_operation(target)
         updated_rem = self.db.update_remediation(
             rem["id"],
             status="succeeded" if post_ok else "failed",
@@ -760,6 +809,31 @@ class RemediationEngine:
                     kind="self_heal_failed", failure_detail=detail, remediation_row=updated_rem, force_notify=True,
                 )
         return count
+
+    def reconcile_deleted_containers(self, min_quiet_seconds: float = 20.0) -> list[str]:
+        """清理因容器被删除/销毁而永远不可能自愈或恢复探测的孤儿事件（静默关单，不推送骚扰恢复卡）。"""
+        closed: list[str] = []
+        try:
+            items = self.db.list_incidents(active_only=True, limit=500)
+            now = time.time()
+            for inc in items:
+                container = str(inc.get("container") or "").strip()
+                if not container or inc.get("service") == "cloud-host" or self._is_external_incident(inc):
+                    continue
+                last_activity = float(inc.get("last_alert_at") or inc.get("created_at") or now)
+                if now - last_activity < float(min_quiet_seconds):
+                    continue
+                if self._inspect_container(container) is not None:
+                    continue
+                _, _, just_closed = self.db.resolve_incident(
+                    inc["id"], operator="lifecycle-guard",
+                    comment="目标容器已不存在且超过静默宽限期，自动关闭孤儿事件。", source="container-removed",
+                )
+                if just_closed:
+                    closed.append(inc["id"])
+        except Exception as exc:
+            logger.warning("孤儿事件清理异常: %s", exc)
+        return closed
 
     def reconcile_manual_recovery(self) -> list[str]:
         """自动感知人工修复（docker start/restart、修配置、清磁盘）生效后核销 Incident 并推送 ✅ 恢复闭环通知。"""

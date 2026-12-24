@@ -389,12 +389,13 @@ def extract_container_endpoints(
             if ip and ip not in ip_list:
                 ip_list.append(ip)
 
-    explicit_http = explicit_port in COMMON_HTTP_PORTS and effective_tier != "stateful"
+    # 无状态业务端口（含显式 probe_port）优先 HTTP 探测并在非超时协议异常时 TCP 兜底，消除非标 HTTP 端口 5xx 盲区
+    explicit_http = effective_tier != "stateful"
     for port in ports:
         if explicit_port > 0:
             scheme = (probe_scheme or ("http" if explicit_http else "tcp")).lower()
         else:
-            scheme = "http" if (effective_tier == "stateless" and port in COMMON_HTTP_PORTS) else "tcp"
+            scheme = "http" if effective_tier == "stateless" else "tcp"
         for ip in ip_list[:2]:
             # probe_port 只指定端口不指定 URL 时，允许协议不符的非超时异常 TCP 兜底；probe_url 仍严格以 HTTP 结果为准
             _add(scheme, ip, port, "/", direct=True, explicit=False)
@@ -405,7 +406,7 @@ def extract_container_endpoints(
         if explicit_port > 0:
             scheme = (probe_scheme or ("http" if explicit_http else "tcp")).lower()
         else:
-            scheme = "http" if (effective_tier == "stateless" and port in COMMON_HTTP_PORTS) else "tcp"
+            scheme = "http" if effective_tier == "stateless" else "tcp"
         if not endpoints:
             for host_candidate in ["host.docker.internal"] + ([gateway_host] if gateway_host else []):
                 _add(scheme, host_candidate, port, "/", direct=False, explicit=False)
@@ -545,6 +546,7 @@ class DockerWatcher:
 
         self._probe_fail_streak: dict[str, int] = {}
         self._port_fail_active: dict[str, dict[str, dict[str, Any]]] = {}
+        self._self_operation_until: dict[str, float] = {}
 
         self._log_cursor: dict[str, float] = {}
         self._log_boundary_hashes: dict[str, set[str]] = {}
@@ -563,6 +565,50 @@ class DockerWatcher:
         except Exception:
             return None
         return self._docker_client
+
+    def mark_self_operation(self, name: str, duration: float = 120.0) -> None:
+        """标记平台自身正在对目标容器执行重启/拉起，忽略该窗口内由本次操作引起的预期内 die/stop/kill 事件。"""
+        if not name:
+            return
+        with self._lock:
+            self._self_operation_until[name] = time.time() + max(5.0, float(duration))
+
+    def clear_self_operation(self, name: str) -> None:
+        if not name:
+            return
+        with self._lock:
+            self._self_operation_until.pop(name, None)
+
+    def reset_anomalies_for_containers(self, names: set[str]) -> None:
+        """静默解除后重置目标容器的已报告异常标记，使下一轮 scan_once 对仍未恢复的故障重新投递告警。"""
+        if not names:
+            return
+        with self._lock:
+            for key in list(self._active_anomalies.keys()):
+                if (self._active_anomalies.get(key) or {}).get("container") in names:
+                    self._active_anomalies.pop(key, None)
+
+    def _resolved_events_for_container_locked(self, name: str, reason: str) -> list[AlertItem]:
+        out: list[AlertItem] = []
+        for key in list(self._active_anomalies.keys()):
+            meta = self._active_anomalies.get(key) or {}
+            if meta.get("container") != name:
+                continue
+            self._active_anomalies.pop(key, None)
+            out.append(
+                self._build_alert(
+                    status="resolved",
+                    name=name,
+                    alertname=key.split(":", 1)[1] if ":" in key else "ContainerCrashed",
+                    severity=meta.get("severity", "critical"),
+                    category=meta.get("category", "availability"),
+                    summary=f"容器 {name} {reason}（{key.split(':', 1)[-1]} 解除跟踪）",
+                    desc=f"{reason}，原告警异常状态已解除。",
+                    tier=meta.get("tier", ""),
+                    owner=meta.get("owner", ""),
+                )
+            )
+        return out
 
     def _resolve_service_cfg(self, info: dict[str, Any], attrs: dict[str, Any]) -> dict[str, Any]:
         name = info["container"]
@@ -670,7 +716,9 @@ class DockerWatcher:
         labels = {k: str(v) for k, v in attrs.items() if isinstance(v, (str, int, float))}
         if labels.get("image"):
             self._container_images[name] = str(labels["image"])
-        if name.startswith("opspilot-") or name in ("opspilot", "blackbox-exporter"):
+        from app.core.risk import is_self_container as _is_self_c
+
+        if _is_self_c(name, labels={k: str(v) for k, v in attrs.items()}):
             return []
         if self.registry is not None:
             try:
@@ -686,6 +734,22 @@ class DockerWatcher:
         self.last_event_ts = now
 
         with self._lock:
+            for k, exp in list(self._self_operation_until.items()):
+                if exp <= now:
+                    self._self_operation_until.pop(k, None)
+
+            # 平台自身重启/拉起窗口内的 stop/die 属于本次修复操作过程，不作为新崩溃告警（结果由自愈执行器真实复检）
+            if action in ("die", "stop", "kill") and now < self._self_operation_until.get(name, 0.0):
+                return []
+
+            if action in ("destroy", "remove"):
+                self._manual_stop_ts.pop(name, None)
+                self._baseline_stopped.add(name)
+                self._probe_fail_streak = {k: v for k, v in self._probe_fail_streak.items() if not k.startswith(f"{name}:")}
+                self._port_fail_active.pop(name, None)
+                self._ever_running.discard(name)
+                return self._resolved_events_for_container_locked(name, "已被删除或销毁")
+
             if action == "kill":
                 sig = str(attrs.get("signal", ""))
                 if sig in ("15", "SIGTERM", "2", "SIGINT"):
@@ -694,7 +758,7 @@ class DockerWatcher:
             if action == "stop":
                 self._manual_stop_ts[name] = now
                 return []
-            if action == "start":
+            if action in ("start", "restart"):
                 self._manual_stop_ts.pop(name, None)
                 self._baseline_stopped.discard(name)
                 return []
@@ -703,6 +767,10 @@ class DockerWatcher:
                     exit_code = int(str(attrs.get("exitCode", "0")))
                 except ValueError:
                     exit_code = 0
+                # 人工 docker stop / docker restart（120s 内收到 SIGTERM/SIGINT）：计划内停机，保持停机不拉起、不发崩溃告警
+                if now - self._manual_stop_ts.get(name, 0.0) <= 120.0:
+                    self._baseline_stopped.add(name)
+                    return self._resolved_events_for_container_locked(name, "已进入人工计划停机状态")
                 if exit_code == 0:
                     # ExitCode=0 正常退出不触发秒级崩溃自愈；记录基线避免误拉起人工停止的服务
                     self._baseline_stopped.add(name)
@@ -942,6 +1010,10 @@ class DockerWatcher:
         # 端口级探测：逐端口独立防抖计数，任一端口连续 >= 2 次失败即告警，全部端口恢复才解除
         port_results = pr.get("results") or []
         endpoints = pr.get("endpoints") or []
+        if self.registry is not None and hasattr(self.registry, "record_probe_protocol"):
+            for r_idx, res in enumerate(port_results):
+                ep = endpoints[r_idx] if r_idx < len(endpoints) else {}
+                self.registry.record_probe_protocol(str(ep.get("host") or ""), int(ep.get("port") or 0), res)
         failing_now: dict[str, dict[str, Any]] = {}
         seen_streak_keys = set()
         for idx, res in enumerate(port_results):
@@ -1070,6 +1142,13 @@ class DockerWatcher:
                         seen_keys=seen_anomaly_keys, alerts=alerts, tier=tier, owner=svc_cfg.get("owner", ""),
                     )
                 elif status in ("exited", "dead") and exit_code != 0:
+                    # 人工停机标记豁免，以及“首次见到时早已停止超过 120s 且从未见过运行”的既存停止容器不当作新崩溃
+                    if now - self._manual_stop_ts.get(name, 0.0) <= 300.0 or (
+                        finished_ts > 0 and (now - finished_ts) > 120.0 and name not in self._ever_running
+                    ):
+                        self._baseline_stopped.add(name)
+                        alerts.extend(self._resolved_events_for_container_locked(name, "已处于人工/历史停机状态"))
+                        continue
                     hard_fault = True
                     self._emit_or_track(
                         name=name, alertname="ContainerCrashed", severity="critical", category="availability",

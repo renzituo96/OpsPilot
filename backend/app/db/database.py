@@ -611,6 +611,25 @@ class Database:
                 ).fetchall()
             return [dict(r) for r in rows]
 
+    def list_remediations_batch(self, incident_ids: list[str], per_incident_limit: int = 3) -> dict[str, list[dict[str, Any]]]:
+        """批量获取多个事件的最近 N 条处置记录（消除列表接口 N+1 查询与每行新建 SQLite 连接开销）。"""
+        out: dict[str, list[dict[str, Any]]] = {iid: [] for iid in incident_ids}
+        ids = [str(x) for x in dict.fromkeys(incident_ids) if x]
+        if not ids:
+            return out
+        placeholders = ",".join("?" for _ in ids)
+        with self._session() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM remediations WHERE incident_id IN ({placeholders}) ORDER BY created_at DESC",
+                tuple(ids),
+            ).fetchall()
+        for r in rows:
+            d = dict(r)
+            bucket = out.setdefault(str(d.get("incident_id") or ""), [])
+            if len(bucket) < per_incident_limit:
+                bucket.append(d)
+        return out
+
     def list_interrupted_remediations(self) -> list[dict[str, Any]]:
         """服务重启时仍处于 executing 状态的自愈记录（需立即复检确认真实结果）。"""
         with self._session() as conn:
